@@ -381,7 +381,7 @@ impl RootView {
         }
 
         // The color of the test must not stay on when nobody sees how to end it.
-        if self.lighting.test.is_some() && !(window_open && self.tab == Tab::Lighting) {
+        if self.lighting.test.is_some() && !(window_open && self.tab == Tab::Settings) {
             self.set_led_test(None, cx);
         }
 
@@ -463,7 +463,7 @@ impl RootView {
             .collect()
     }
 
-    /// Follows the lock keys, the microphone and the music as far as the lighting shows them.
+    /// Follows the microphone and the music as far as the lighting shows them.
     fn follow_live_input(&mut self) {
         let config = &self.lighting.config;
         let visible = self.lighting.active && !self.dark;
@@ -477,7 +477,6 @@ impl RootView {
 
         let mut indicators = BTreeSet::new();
         if visible && !config.indicators.is_empty() {
-            let [caps, num, scroll] = system::lock_keys();
             let now = Instant::now();
             if config.indicators.contains_key(&Indicator::MicMuted)
                 && now >= self.next_microphone_check
@@ -485,15 +484,8 @@ impl RootView {
                 self.next_microphone_check = now + MICROPHONE_INTERVAL;
                 self.microphone_muted = audio::microphone_muted().unwrap_or(false);
             }
-            for (indicator, on) in [
-                (Indicator::CapsLock, caps),
-                (Indicator::NumLock, num),
-                (Indicator::ScrollLock, scroll),
-                (Indicator::MicMuted, self.microphone_muted),
-            ] {
-                if on && config.indicators.contains_key(&indicator) {
-                    indicators.insert(indicator);
-                }
+            if self.microphone_muted && config.indicators.contains_key(&Indicator::MicMuted) {
+                indicators.insert(Indicator::MicMuted);
             }
         }
         if indicators != self.indicators {
@@ -797,6 +789,7 @@ impl RootView {
             .px_5()
             .py_2()
             .text_xs()
+            .bg(theme::chrome())
             .border_t_1()
             .border_color(theme::border())
             .child(div().flex_1().min_w_0().text_color(color).child(text))
@@ -832,13 +825,13 @@ impl Render for RootView {
             Tab::Oled => self.render_oled(cx).into_any_element(),
             Tab::Analog => self.render_analog(cx).into_any_element(),
             Tab::Actuation => self.render_actuation(cx).into_any_element(),
-            Tab::Lighting => match self.lighting.test {
-                Some(channel) => self.render_led_test(channel, cx).into_any_element(),
-                None => self.render_lighting(cx).into_any_element(),
-            },
+            Tab::Lighting => self.render_lighting(cx).into_any_element(),
             Tab::Controller => self.render_controller(cx).into_any_element(),
             Tab::Profiles => self.render_profiles(cx).into_any_element(),
-            Tab::Settings => self.render_settings(cx).into_any_element(),
+            Tab::Settings => match self.lighting.test {
+                Some(channel) => self.render_led_test(channel, cx).into_any_element(),
+                None => self.render_settings(cx).into_any_element(),
+            },
             Tab::Console => self.render_console(window, cx).into_any_element(),
         };
         div()
@@ -858,24 +851,18 @@ impl Render for RootView {
                     .child(self.render_navigation(cx))
                     .child(
                         div()
+                            .id(("content", self.tab as usize))
                             .flex_1()
                             .min_w_0()
+                            .h_full()
+                            .p_5()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .id(("content", self.tab as usize))
-                                    .flex_1()
-                                    .min_h_0()
-                                    .p_5()
-                                    .flex()
-                                    .flex_col()
-                                    // The console scrolls its own list.
-                                    .when(self.tab != Tab::Console, |this| this.overflow_y_scroll())
-                                    .child(content),
-                            )
-                            .child(self.render_status()),
+                            // The console scrolls its own list.
+                            .when(self.tab != Tab::Console, |this| this.overflow_y_scroll())
+                            .child(content),
                     ),
             )
+            .child(self.render_status())
     }
 }

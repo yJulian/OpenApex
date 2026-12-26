@@ -26,6 +26,7 @@ impl RootView {
             .gap_4()
             .child(self.render_appearance(cx))
             .child(self.render_keyboard_settings(cx))
+            .child(self.render_broken_leds(cx))
             .child(self.render_behavior(cx))
             .child(self.render_about(cx))
     }

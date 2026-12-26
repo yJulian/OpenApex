@@ -125,8 +125,7 @@ mod imp {
         CreateMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, GetLastInputInfo, LASTINPUTINFO,
-        VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
+        GetKeyboardLayout, GetKeyboardLayoutList, GetLastInputInfo, LASTINPUTINFO,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
@@ -200,13 +199,6 @@ mod imp {
             },
             _ => false,
         }
-    }
-
-    /// Whether Caps Lock, Num Lock and Scroll Lock are on.
-    pub fn lock_keys() -> [bool; 3] {
-        // SAFETY: no preconditions. The lowest bit is the toggle state.
-        [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL]
-            .map(|key| unsafe { GetKeyState(i32::from(key)) } & 1 != 0)
     }
 
     /// File name of the program that owns the foreground window.
@@ -358,9 +350,6 @@ mod imp {
     pub fn foreground_program() -> Option<String> {
         None
     }
-    pub fn lock_keys() -> [bool; 3] {
-        [false; 3]
-    }
     pub fn active_layout() -> u32 {
         0
     }
@@ -378,7 +367,7 @@ mod imp {
 use imp::{Lock, allow_foreground};
 pub use imp::{
     active_layout, autostart, foreground_program, idle_time, installed_layouts, is_minimized,
-    lock_keys, set_autostart,
+    set_autostart,
 };
 
 #[cfg(test)]

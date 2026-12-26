@@ -9,7 +9,7 @@ Only the optional virtual controller needs a driver.
 > Prototype. Not affiliated with or endorsed by SteelSeries.
 
 - **Lighting:** animated backgrounds (rainbow, aurora, fire, music and more) with your own palettes,
-  effects on key presses, and a color for every key. Keys can show Caps Lock, Num Lock, Scroll Lock or
+  effects on key presses, and a color for every key. A key can show
   a muted microphone. The keyboard's own lighting can be restored at any time.
 - **Controller:** analog keys drive the sticks, triggers and buttons of a virtual Xbox 360 controller.
   A key can do something extra when it is pressed all the way.
@@ -100,8 +100,9 @@ git tag v0.2.0
 git push origin main v0.2.0
 ```
 
-The workflow builds the installer and the portable version and attaches them to a new release. It stops if
-the tag and `Cargo.toml` differ.
+The release workflow compares the tag with `Cargo.toml`, runs the checks, builds the installer and the
+portable version, and publishes them as a new release. A stage only starts if the one before succeeded.
+Started by hand, it stops after the build and keeps the files with the run.
 
 ## Calibration
 
@@ -113,10 +114,10 @@ per keyboard model, not on the keyboard, and also applies to the virtual control
 ## Broken LEDs
 
 Single red, green or blue LEDs of these keyboards fail over time, and purple on such a key becomes plain
-blue. *Lighting > Check LEDs* lights all keys red, green and blue in turn; click the keys that stay
+blue. *Settings > Check LEDs* lights all keys red, green and blue in turn; click the keys that stay
 dark. Starlight, Rain, Music and the key press effects then leave out a key whose color needs a broken LED.
-Effects that light all keys, such as the rainbows, and key presses in rainbow colors are not changed. The marks are stored on
-the computer per keyboard model, not in profiles.
+Effects that light all keys, such as the rainbows, and key presses in rainbow colors are not changed. The marks are stored in
+`settings.json` per keyboard model, not in profiles.
 
 ## Virtual controller
 
@@ -166,7 +167,7 @@ Profiles are JSON files with the extension `.openapex`:
     "keys": { "0x1A": "#FF0000" },
     "effect": { "kind": "breathing", "speed": 0.5, "reverse": false },
     "palette": ["#FF3C00", "#6E00C8"],
-    "indicators": { "caps_lock": { "key": "0x39", "color": "#FF0000" } },
+    "indicators": { "mic_muted": { "key": "0x48", "color": "#FF0000" } },
     "press": { "kind": "ripple", "color": "#FFFFFF", "rainbow": false, "speed": 0.5 },
     "brightness": 1.0
   },
@@ -199,7 +200,7 @@ Profiles are JSON files with the extension `.openapex`:
   `lighting` is a color profile.
 - `keys` overrides single keys by HID usage code (`0x1A` is W on a US layout).
 - `palette` replaces the colors of the rainbow, color cycle, aurora and music effects; empty means built-in.
-- `indicators` can be `caps_lock`, `num_lock`, `scroll_lock` and `mic_muted`.
+- `indicators` can be `mic_muted`. The keyboard shows its lock keys on its own.
 - `deep_keys` are active in addition to `keys` while a key is pressed beyond `deep_point`.
 - `lighting.enabled: false` keeps the keyboard's own lighting.
 - `actuation.apply` sends the values to the keyboard. OpenApex only writes `true` if you applied exactly

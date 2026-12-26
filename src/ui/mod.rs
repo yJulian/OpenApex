@@ -6,6 +6,7 @@
 
 mod actuation_tab;
 mod analog_tab;
+mod broken_leds;
 mod components;
 mod console_tab;
 mod controller_tab;
@@ -306,7 +307,7 @@ mod tests {
         let root = &setup.root;
         for (channel, _) in Channel::ALL {
             root.update(cx, |root, cx| {
-                root.tab = Tab::Lighting;
+                root.tab = Tab::Settings;
                 root.set_led_test(Some(channel), cx);
                 root.toggle_broken_led(0x1A, channel, cx);
                 root.toggle_broken_led(0x04, channel, cx);
@@ -321,10 +322,10 @@ mod tests {
             assert!(root.profiles.settings.keyboards.is_empty());
             root.pump(true, cx);
             assert!(root.lighting.test.is_some());
-            assert_eq!(root.lighting.preview.live.broken, root.lighting.broken);
-            root.tab = Tab::Settings;
+            root.tab = Tab::Lighting;
             root.pump(true, cx);
             assert!(root.lighting.test.is_none());
+            assert_eq!(root.lighting.preview.live.broken, root.lighting.broken);
         });
     }
 

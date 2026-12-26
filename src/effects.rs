@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::de::value::{self, StrDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::analog::KeyDepth;
 use crate::audio::{BANDS, Levels};
@@ -144,25 +146,31 @@ impl Default for PressConfig {
     }
 }
 
-/// Something a key can signal.
+/// Something a key can signal. The keyboard shows its lock keys on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Indicator {
-    CapsLock,
-    NumLock,
-    ScrollLock,
     /// The default microphone is muted.
     MicMuted,
 }
 
 impl Indicator {
     /// Label and default key.
-    pub const ALL: [(Self, &'static str, u8); 4] = [
-        (Self::CapsLock, "Caps Lock on", 0x39),
-        (Self::NumLock, "Num Lock on", 0x53),
-        (Self::ScrollLock, "Scroll Lock on", 0x47),
-        (Self::MicMuted, "Microphone muted", 0x48),
-    ];
+    pub const ALL: [(Self, &'static str, u8); 1] = [(Self::MicMuted, "Microphone muted", 0x48)];
+}
+
+/// Reads the indicators of a profile. Skips unknown ones: version 0.1.0 also had the lock keys.
+fn known_indicators<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Indicator, IndicatorKey>, D::Error> {
+    let all = BTreeMap::<String, IndicatorKey>::deserialize(deserializer)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(name, key)| {
+            let name: StrDeserializer<'_, value::Error> = name.as_str().into_deserializer();
+            Some((Indicator::deserialize(name).ok()?, key))
+        })
+        .collect())
 }
 
 /// Where and how an [`Indicator`] is shown.
@@ -244,6 +252,7 @@ pub struct LightingConfig {
     /// Colors for the effects that have their own; empty for the built-in ones.
     pub palette: Vec<Color>,
     pub press: PressConfig,
+    #[serde(deserialize_with = "known_indicators")]
     pub indicators: BTreeMap<Indicator, IndicatorKey>,
     /// `0.0..=1.0`, applied to everything.
     pub brightness: f32,
@@ -806,7 +815,7 @@ mod tests {
         let mut config = config(Effect::RainbowWave, PressEffect::None);
         let (white, green) = (Color::new(255, 255, 255), Color::new(0, 255, 0));
         config.indicators.insert(
-            Indicator::CapsLock,
+            Indicator::MicMuted,
             IndicatorKey {
                 key: W,
                 color: white,
@@ -815,11 +824,11 @@ mod tests {
         let mut renderer = EffectRenderer::default();
         renderer.live.remote = [(W, green), (P, green)].into();
         assert_eq!(renderer.color(&config, W), green);
-        renderer.live.indicators.insert(Indicator::CapsLock);
+        renderer.live.indicators.insert(Indicator::MicMuted);
         assert_eq!(renderer.color(&config, W), white);
         assert_eq!(renderer.color(&config, P), green);
         let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains(r##""caps_lock":{"key":"0x1A""##), "{json}");
+        assert!(json.contains(r##""mic_muted":{"key":"0x1A""##), "{json}");
         assert_eq!(
             serde_json::from_str::<LightingConfig>(&json).unwrap(),
             config
@@ -876,6 +885,16 @@ mod tests {
         config.press.kind = PressEffect::None;
         config.base = purple;
         assert_eq!(renderer.color(&config, W), purple);
+    }
+
+    #[test]
+    fn indicators_of_older_versions_are_skipped() {
+        let config: LightingConfig = serde_json::from_str(
+            r##"{"indicators":{"caps_lock":{"key":"0x39","color":"#FF0000"},
+                               "mic_muted":{"key":"0x48","color":"#FF0000"}}}"##,
+        )
+        .unwrap();
+        assert!(config.indicators.keys().eq([&Indicator::MicMuted]));
     }
 
     #[test]
