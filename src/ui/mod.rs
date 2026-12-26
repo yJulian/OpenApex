@@ -8,6 +8,7 @@ mod actuation_tab;
 mod analog_tab;
 mod components;
 mod console_tab;
+mod controller_tab;
 mod devices_tab;
 mod keyboard;
 mod lighting_tab;
@@ -15,17 +16,20 @@ mod oled_tab;
 mod preview;
 mod profiles_tab;
 mod root;
+mod settings_tab;
 mod text_field;
 mod theme;
+mod titlebar;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowOptions, px, size,
 };
 
+use crate::system::{Instance, Request};
 use crate::tray::{Tray, TrayAction};
 use root::RootView;
 
@@ -50,7 +54,7 @@ pub struct LaunchOptions {
 }
 
 /// Runs the application until the user quits.
-pub fn run(options: LaunchOptions) {
+pub fn run(options: LaunchOptions, instance: Instance) {
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     app.run(move |cx: &mut App| {
         let root = cx.new(|cx| RootView::new(&options, cx));
@@ -62,7 +66,7 @@ pub fn run(options: LaunchOptions) {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
         }
         let show_window = !options.minimized || tray.is_none();
-        cx.spawn(async move |cx| main_loop(root, tray, show_window, cx).await)
+        cx.spawn(async move |cx| main_loop(root, tray, instance, show_window, cx).await)
             .detach();
     });
 }
@@ -71,10 +75,13 @@ pub fn run(options: LaunchOptions) {
 async fn main_loop(
     root: Entity<RootView>,
     tray: Option<Tray>,
+    instance: Instance,
     mut show_window: bool,
     cx: &mut AsyncApp,
 ) {
     let mut window: Option<WindowHandle<RootView>> = None;
+    let mut was_open = false;
+    let mut next_request_check = Instant::now();
     loop {
         if std::mem::take(&mut show_window) {
             let activated = window.is_some_and(|handle| {
@@ -87,17 +94,34 @@ async fn main_loop(
             }
         }
 
+        let mut quit = false;
         let is_open = cx.update(|cx| {
+            if Instant::now() >= next_request_check {
+                next_request_check = Instant::now() + BACKGROUND_TICK;
+                match instance.poll() {
+                    Some(Request::Show) => show_window = true,
+                    Some(Request::Open(path)) => {
+                        show_window = true;
+                        root.update(cx, |root, cx| root.open_requested(path, cx));
+                    }
+                    Some(Request::Quit) => quit = true,
+                    None => {}
+                }
+            }
             for action in tray.iter().flat_map(Tray::poll) {
                 match action {
                     TrayAction::ShowWindow => show_window = true,
-                    TrayAction::Quit => {
-                        root.update(cx, |root, cx| root.shutdown(cx));
-                        cx.quit();
-                    }
+                    TrayAction::Quit => quit = true,
                 }
             }
             let is_open = !cx.windows().is_empty();
+            quit |= was_open && !is_open && !root.read(cx).closes_to_tray();
+            was_open = is_open;
+            if quit {
+                root.update(cx, |root, cx| root.shutdown(cx));
+                cx.quit();
+                return is_open;
+            }
             root.update(cx, |root, cx| root.pump(is_open, cx));
             is_open
         });
@@ -111,18 +135,203 @@ async fn main_loop(
 }
 
 async fn open_window(root: Entity<RootView>, cx: &mut AsyncApp) -> Option<WindowHandle<RootView>> {
-    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1120.0), px(760.0)), cx));
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1180.0), px(800.0)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(980.0), px(640.0))),
+        window_min_size: Some(size(px(1140.0), px(640.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("OpenApex".into()),
+            appears_transparent: true,
             ..Default::default()
         }),
         ..Default::default()
     };
-    cx.open_window(options, move |_, _| root)
-        .await
-        .inspect_err(|error| log::error!("cannot open the window: {error:#}"))
-        .ok()
+    cx.open_window(options, move |window, _| {
+        window
+            .observe_window_appearance(|window, _| window.refresh())
+            .detach();
+        root
+    })
+    .await
+    .inspect_err(|error| log::error!("cannot open the window: {error:#}"))
+    .ok()
+}
+
+/// Runs the views on GPUI's test platform: everything is laid out and painted, but no window
+/// opens and only the simulated keyboard is used.
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+
+    use super::root::Tab;
+    use super::*;
+    use crate::effects::{Effect, PressEffect};
+    use crate::hid::HidCommand;
+    use crate::profile::{AppRule, Profile, ThemeMode};
+    use crate::protocol::keys::Layout;
+    use crate::protocol::lighting::Color;
+
+    struct Setup {
+        root: Entity<RootView>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> (Setup, &'a mut VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("openapex-ui-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The simulation and its clock run on real threads.
+        cx.executor().allow_parking();
+        let options = LaunchOptions {
+            mock: true,
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let (root, cx) = cx.add_window_view(|_, cx| RootView::new(&options, cx));
+        cx.simulate_resize(size(px(1180.0), px(800.0)));
+        let setup = Setup { root, dir };
+        pump_until(&setup.root, cx, |root| root.analog.is_some());
+        (setup, cx)
+    }
+
+    /// Drives the view like the main loop does.
+    fn pump_until(
+        root: &Entity<RootView>,
+        cx: &mut VisualTestContext,
+        done: impl Fn(&RootView) -> bool,
+    ) {
+        for _ in 0..400 {
+            root.update(cx, |root, cx| root.pump(true, cx));
+            cx.run_until_parked();
+            if root.read_with(cx, |root, _| done(root)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not met");
+    }
+
+    #[gpui::test]
+    fn every_page_renders_in_every_look(cx: &mut TestAppContext) {
+        let (setup, cx) = open("pages", cx);
+        let root = &setup.root;
+        root.update(cx, |root, cx| {
+            root.change_settings(|settings| settings.developer = true, cx);
+            root.send_hid(HidCommand::StartCalibration);
+        });
+        pump_until(root, cx, |root| root.calibrated_keys.is_some());
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+            for layout in [Layout::Ansi, Layout::Iso, Layout::Jis] {
+                for (tab, ..) in Tab::ALL {
+                    root.update(cx, |root, cx| {
+                        root.tab = tab;
+                        root.lighting.active = true;
+                        root.lighting.config.effect.kind = Effect::RainbowWave;
+                        root.lighting.config.press.kind = PressEffect::Ripple;
+                        root.controller.selected = [0x1A].into();
+                        root.change_settings(
+                            |settings| {
+                                settings.theme = theme;
+                                settings.layout = Some(layout);
+                            },
+                            cx,
+                        );
+                        root.pump(true, cx);
+                    });
+                    cx.run_until_parked();
+                    assert!(root.read_with(cx, |root, _| root.tab == tab));
+                }
+            }
+        }
+        // The developer pages disappear together with their switch.
+        root.update(cx, |root, cx| {
+            root.tab = Tab::Console;
+            root.change_settings(|settings| settings.developer = false, cx);
+        });
+        cx.run_until_parked();
+        assert!(root.read_with(cx, |root, _| root.tab == Tab::Settings));
+    }
+
+    #[gpui::test]
+    fn navigation_and_enter_key_react_to_clicks(cx: &mut TestAppContext) {
+        let (setup, cx) = open("clicks", cx);
+        let root = &setup.root;
+        let click = |cx: &mut VisualTestContext, x: f32, y: f32| {
+            cx.simulate_click(point(px(x), px(y)), Modifiers::default());
+            cx.run_until_parked();
+        };
+        // Second entry of the navigation.
+        click(cx, 80.0, titlebar::HEIGHT + 8.0 + 36.0 + 4.0 + 18.0);
+        assert!(root.read_with(cx, |root, _| root.tab == Tab::Actuation));
+
+        root.update(cx, |root, cx| {
+            root.tab = Tab::Lighting;
+            root.change_settings(|settings| settings.layout = Some(Layout::Iso), cx);
+        });
+        cx.run_until_parked();
+        // Find the keyboard by probing: the first hit is the left edge of Esc.
+        let selected = |cx: &mut VisualTestContext, x: f32, y: f32| {
+            root.update(cx, |root, _| root.lighting.selected.clear());
+            click(cx, x, y);
+            root.read_with(cx, |root, _| root.lighting.selected.first().copied())
+        };
+        let left = 170.0 + 20.0 + 16.0 + 1.0;
+        let unit = lighting_tab::FULL_UNIT;
+        let top = (100..300)
+            .step_by(2)
+            .map(|y| y as f32)
+            .find(|&y| selected(cx, left + 10.0, y) == Some(0x29))
+            .expect("Esc not found");
+        // `at` addresses the middle of a place on the board, in key units.
+        let mut at = |x: f32, y: f32| selected(cx, left + x * unit, top + y * unit);
+        assert_eq!(at(14.5, 2.4), Some(0x28), "upper half of Enter");
+        assert_eq!(at(14.5, 3.4), Some(0x28), "lower half of Enter");
+        // The notch belongs to '#'.
+        assert_eq!(at(13.6, 3.4), Some(0x32));
+        assert_eq!(at(13.6, 2.4), Some(0x28));
+    }
+
+    #[gpui::test]
+    fn program_profile_is_used_and_undone(cx: &mut TestAppContext) {
+        let (setup, cx) = open("rules", cx);
+        let root = &setup.root;
+        let game = setup.dir.join("game.openapex");
+        Profile::from_json(
+            r##"{"format":"openapex-profile","version":1,"lighting":{"base":"#FF0000"}}"##,
+        )
+        .unwrap()
+        .save(&game)
+        .unwrap();
+        let blue = Color::new(0, 0, 255);
+        let base =
+            |cx: &mut VisualTestContext| root.read_with(cx, |root, _| root.lighting.config.base);
+        root.update(cx, |root, cx| {
+            root.lighting.config.base = blue;
+            root.change_settings(
+                |settings| {
+                    settings.app_rules.push(AppRule {
+                        program: "Game.exe".into(),
+                        profile: game,
+                    });
+                },
+                cx,
+            );
+            root.follow_program("explorer.exe", cx);
+        });
+        assert_eq!(base(cx), blue);
+        root.update(cx, |root, cx| root.follow_program("game.exe", cx));
+        assert_eq!(base(cx), Color::new(255, 0, 0));
+        // Quitting during the game must keep the normal settings.
+        root.update(cx, |root, cx| root.save_session(cx));
+        let session = Profile::load(&setup.dir.join("last-session.openapex")).unwrap();
+        assert_eq!(session.lighting.unwrap().colors.base, blue);
+        root.update(cx, |root, cx| root.follow_program("explorer.exe", cx));
+        assert_eq!(base(cx), blue);
+    }
 }

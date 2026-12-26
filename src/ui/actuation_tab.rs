@@ -8,7 +8,7 @@ use super::root::RootView;
 use super::theme;
 use crate::hid::HidCommand;
 use crate::protocol::actuation::{ActuationConfig, KeyActuation, MAX_MM, MIN_MM};
-use crate::protocol::keys::layout_rows;
+use crate::protocol::keys::analog_keys;
 use crate::protocol::{Support, profile_for};
 
 /// Rounds a slider position to 0.1 mm.
@@ -166,7 +166,7 @@ impl RootView {
                     )
                     .child(keyboard(
                         &self.labels,
-                        layout_rows(self.is_iso()),
+                        analog_keys(self.layout()),
                         ANALOG_UNIT,
                         |hid| {
                             let key = self.actuation.key(hid);

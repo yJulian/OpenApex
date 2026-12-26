@@ -11,18 +11,33 @@ use super::theme;
 use crate::hid::HidCommand;
 use crate::hid::mock::MockMode;
 use crate::protocol::actuation::MAX_MM;
-use crate::protocol::keys::layout_rows;
+use crate::protocol::keys::analog_keys;
 
 /// Keys with a permanent slider in manual mock mode: W, A, S, D, Space.
 const MOCK_SLIDERS: [u8; 5] = [0x1A, 0x04, 0x16, 0x07, 0x2C];
-/// Only on ISO boards.
-const ISO_BACKSLASH: u8 = 0x64;
 
 impl RootView {
-    pub(super) fn is_iso(&self) -> bool {
-        self.analog
-            .as_ref()
-            .is_some_and(|frame| frame.key(ISO_BACKSLASH).is_some())
+    /// PID of the connected keyboard, unless it is simulated.
+    pub(super) fn real_pid(&self) -> Option<u16> {
+        let interface = &self.connection.as_ref()?.interface;
+        (!interface.is_mock).then_some(interface.pid)
+    }
+
+    fn is_calibrated(&self) -> bool {
+        self.real_pid()
+            .and_then(|pid| self.profiles.settings.keyboards.get(&pid))
+            .is_some_and(|keyboard| !keyboard.calibration.is_empty())
+    }
+
+    /// Sends the stored calibrations to the HID thread.
+    pub(super) fn send_calibrations(&self) {
+        let keyboards = &self.profiles.settings.keyboards;
+        self.send_hid(HidCommand::SetCalibrations(
+            keyboards
+                .iter()
+                .map(|(&pid, keyboard)| (pid, keyboard.calibration.clone()))
+                .collect(),
+        ));
     }
 
     pub(super) fn render_analog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -59,9 +74,9 @@ impl RootView {
                             .gap_3()
                             .child(button(
                                 "recalibrate",
-                                "Recalibrate",
+                                "Measure rest position",
                                 ButtonStyle::Normal,
-                                supported,
+                                supported && self.calibrated_keys.is_none(),
                                 cx.listener(|this, _, _, cx| {
                                     this.analog = None;
                                     this.send_hid(HidCommand::Recalibrate);
@@ -70,9 +85,10 @@ impl RootView {
                             ))
                             .child(div().text_color(theme::muted()).child(status)),
                     )
+                    .child(self.render_calibration(supported && frame.is_some(), cx))
                     .child(keyboard(
                         &self.labels,
-                        layout_rows(self.is_iso()),
+                        analog_keys(self.layout()),
                         ANALOG_UNIT,
                         |hid| match frame.and_then(|frame| frame.key(hid)) {
                             Some(key) => KeyTile {
@@ -81,7 +97,10 @@ impl RootView {
                                     format!("{:.0} %", key.depth * 100.0).into(),
                                     format!("{:.1} mm", key.millimetres()).into(),
                                 ],
-                                selected: manual && self.mock_key == hid,
+                                selected: match &self.calibrated_keys {
+                                    Some(done) => done.contains(&hid),
+                                    None => manual && self.mock_key == hid,
+                                },
                                 ..Default::default()
                             },
                             None => KeyTile {
@@ -95,10 +114,79 @@ impl RootView {
                         }),
                     ))
                     .child(hint(
-                        "Travel is estimated from the vendor's threshold table. Press each key fully once so that its range is learned.",
+                        "Travel in mm is an estimate based on the vendor's threshold table.",
                     )),
             )
-            .when(mocked, |this| this.child(self.render_mock_controls(manual, cx)))
+            .when(mocked, |this| {
+                this.child(self.render_mock_controls(manual, cx))
+            })
+    }
+
+    fn render_calibration(&self, ready: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let row = div().flex().items_center().gap_3();
+        let Some(done) = &self.calibrated_keys else {
+            let calibrated = self.is_calibrated();
+            return row
+                .child(button(
+                    "calibrate",
+                    "Calibrate keys...",
+                    if calibrated {
+                        ButtonStyle::Normal
+                    } else {
+                        ButtonStyle::Primary
+                    },
+                    ready,
+                    cx.listener(|this, _, _, _| this.send_hid(HidCommand::StartCalibration)),
+                ))
+                .when(calibrated, |this| {
+                    this.child(button(
+                        "calibration-reset",
+                        "Remove calibration",
+                        ButtonStyle::Normal,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(pid) = this.real_pid() {
+                                this.change_settings(
+                                    |settings| {
+                                        if let Some(keyboard) = settings.keyboards.get_mut(&pid) {
+                                            keyboard.calibration.clear();
+                                        }
+                                    },
+                                    cx,
+                                );
+                                this.send_calibrations();
+                            }
+                        }),
+                    ))
+                })
+                .child(hint(if calibrated {
+                    "This keyboard is calibrated."
+                } else {
+                    "Not calibrated: keys with a short sensor range may not reach 100 %."
+                }));
+        };
+        row.child(button(
+            "calibration-finish",
+            "Finish",
+            ButtonStyle::Primary,
+            !done.is_empty(),
+            cx.listener(|this, _, _, _| this.send_hid(HidCommand::FinishCalibration)),
+        ))
+        .child(button(
+            "calibration-cancel",
+            "Cancel",
+            ButtonStyle::Normal,
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.calibrated_keys = None;
+                this.send_hid(HidCommand::CancelCalibration);
+                cx.notify();
+            }),
+        ))
+        .child(div().text_color(theme::accent()).child(format!(
+            "Press every key firmly all the way down once. {} measured. Keys you skip are estimated from the others.",
+            done.len()
+        )))
     }
 
     fn render_mock_controls(&self, manual: bool, cx: &mut Context<Self>) -> impl IntoElement {

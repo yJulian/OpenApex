@@ -2,55 +2,84 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use gpui::{
-    Context, Entity, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
-    px,
+    Context, Entity, SharedString, Subscription, UniformListScrollHandle, Window, WindowAppearance,
+    div, prelude::*, px,
 };
 
-use super::components::{ButtonStyle, button, toggle};
+use super::controller_tab::ControllerState;
 use super::keyboard::KeyLabels;
 use super::lighting_tab::LightingState;
 use super::profiles_tab::ProfileState;
 use super::text_field::{TextField, TextFieldEvent};
+use super::titlebar::ICON_FONT;
 use super::{LaunchOptions, theme};
 use crate::analog::{AnalogFrame, ChannelSink};
+use crate::effects::{EffectRenderer, LightingConfig};
+use crate::gamepad::{ControllerConfig, Gamepad};
 use crate::hid::mock::MockInput;
 use crate::hid::worker::HidWorker;
 use crate::hid::{CaptureFilter, Connection, HidCommand, HidEvent, InterfaceInfo, Packet};
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::{GifInfo, OledCommand, OledEngine, OledEvent, OledSource};
 use crate::oled::framebuffer::FrameBuffer;
+use crate::profile::ThemeMode;
 use crate::protocol::ReportKind;
 use crate::protocol::actuation::ActuationConfig;
-use crate::protocol::lighting::LightingConfig;
+use crate::protocol::keys::Layout;
+use crate::system::{self, InstalledLayout};
 
 /// Packets kept in the console.
 const MAX_PACKETS: usize = 2000;
+/// Frame time of the lighting preview.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
+/// How often slowly changing things of the system are checked.
+const SYSTEM_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
-    Devices,
-    Oled,
-    Analog,
-    Actuation,
     Lighting,
+    Actuation,
+    Analog,
+    Controller,
+    Oled,
     Profiles,
+    Settings,
+    Devices,
     Console,
 }
 
 impl Tab {
-    const ALL: [(Self, &'static str); 7] = [
-        (Self::Devices, "Devices"),
-        (Self::Oled, "OLED"),
-        (Self::Analog, "Analog Monitor"),
-        (Self::Actuation, "Actuation"),
-        (Self::Lighting, "Lighting"),
-        (Self::Profiles, "Profiles"),
-        (Self::Console, "HID Console"),
+    /// Label and glyph of the Windows icon font. The last [`Self::DEVELOPER`] entries are hidden
+    /// by default.
+    pub(super) const ALL: [(Self, &'static str, &'static str); 9] = [
+        (Self::Lighting, "Lighting", "\u{EA80}"),
+        (Self::Actuation, "Actuation", "\u{E9E9}"),
+        (Self::Analog, "Analog", "\u{E9D9}"),
+        (Self::Controller, "Controller", "\u{E7FC}"),
+        (Self::Oled, "Display", "\u{E7F4}"),
+        (Self::Profiles, "Profiles", "\u{E8F1}"),
+        (Self::Settings, "Settings", "\u{E713}"),
+        (Self::Devices, "Devices", "\u{E772}"),
+        (Self::Console, "HID console", "\u{E756}"),
     ];
+    const DEVELOPER: usize = 2;
+}
+
+const OWN_PROGRAM: &str = "openapex.exe";
+
+/// Most likely layout for the language of a Windows keyboard layout.
+fn guess_layout(labels: u32) -> Layout {
+    match labels >> 16 {
+        // US, Chinese, Korean, Thai
+        0x0409 | 0x0404 | 0x0804 | 0x0412 | 0x041E => Layout::Ansi,
+        0x0411 => Layout::Jis,
+        _ => Layout::Iso,
+    }
 }
 
 /// Severity of the status line.
@@ -100,7 +129,15 @@ pub struct RootView {
     pub(super) interfaces: Vec<InterfaceInfo>,
     pub(super) connection: Option<Connection>,
     pub(super) labels: KeyLabels,
+    pub(super) installed_layouts: Vec<InstalledLayout>,
+    pub(super) autostart: bool,
+    pub(super) show_all_interfaces: bool,
+    next_system_check: Instant,
+    /// Lighting and display were turned dark because the user is away.
+    dark: bool,
     pub(super) analog: Option<AnalogFrame>,
+    /// Keys measured so far while a guided calibration runs.
+    pub(super) calibrated_keys: Option<BTreeSet<u8>>,
     polling: bool,
     pub(super) mock_key: u8,
 
@@ -113,6 +150,7 @@ pub struct RootView {
     pub(super) applied_actuation: Option<ActuationConfig>,
 
     pub(super) lighting: LightingState,
+    pub(super) controller: ControllerState,
     pub(super) profiles: ProfileState,
 
     pub(super) console: ConsoleState,
@@ -129,6 +167,8 @@ impl RootView {
         // The UI is just one consumer of the analog stream; see `analog::AnalogSink`.
         let (sink, analog_frames) = ChannelSink::new("ui", 32);
         hid.send(HidCommand::AddSink(Box::new(sink)));
+        let gamepad = Gamepad::spawn();
+        hid.send(HidCommand::AddSink(gamepad.sink()));
         let engine = OledEngine::spawn(hid.sender());
 
         let oled_text = cx.new(|cx| TextField::new("OpenApex", "Text to display", false, cx));
@@ -168,7 +208,13 @@ impl RootView {
             tab: Tab::default(),
             interfaces: Vec::new(),
             connection: None,
-            labels: KeyLabels::load(),
+            labels: KeyLabels::load(system::active_layout()),
+            installed_layouts: system::installed_layouts(),
+            autostart: system::autostart(),
+            show_all_interfaces: false,
+            next_system_check: Instant::now(),
+            dark: false,
+            calibrated_keys: None,
             analog: None,
             polling: false,
             mock_key: 0x1A,
@@ -195,7 +241,15 @@ impl RootView {
                 config: lighting,
                 active: false,
                 selected: BTreeSet::new(),
+                editing_press: false,
                 hex,
+                preview: EffectRenderer::default(),
+                preview_time: Instant::now(),
+            },
+            controller: ControllerState {
+                gamepad: Some(gamepad),
+                config: ControllerConfig::default(),
+                selected: BTreeSet::new(),
             },
             profiles: ProfileState::new(options),
             console: ConsoleState {
@@ -211,6 +265,8 @@ impl RootView {
             _subscriptions: subscriptions,
         };
         this.restore_settings(options.profile.clone(), cx);
+        this.refresh_labels();
+        this.send_calibrations();
         if let Some(path) = options.gif.clone() {
             this.oled.loading = Some(path.clone());
             this.send_oled(OledCommand::LoadGif { path, show: true });
@@ -218,11 +274,16 @@ impl RootView {
         this
     }
 
+    pub fn closes_to_tray(&self) -> bool {
+        self.profiles.settings.close_to_tray
+    }
+
     /// Saves the settings and stops the background threads. Called before the application quits.
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.save_session(cx);
         self.engine = None;
         self.hid = None;
+        self.controller.gamepad = None;
     }
 
     pub(super) fn send_hid(&self, command: HidCommand) {
@@ -256,19 +317,21 @@ impl RootView {
         // Sensor polling costs USB bandwidth; only do it while somebody is looking.
         let polling = window_open
             && match self.tab {
-                Tab::Analog | Tab::Actuation => true,
-                // One frame is enough to tell ISO from ANSI.
-                Tab::Lighting => self.analog.is_none(),
+                Tab::Analog | Tab::Actuation | Tab::Controller => true,
+                Tab::Lighting => self.lighting.config.needs_presses(),
                 _ => false,
             };
+        let polling = polling
+            || self.controller.config.enabled
+            // One frame is enough to recognize the layout.
+            || window_open && self.analog.is_none();
         if polling != self.polling {
             self.polling = polling;
             self.send_hid(HidCommand::SetAnalogPolling(polling));
         }
 
         self.autosave(cx);
-
-        let mut changed = false;
+        let mut changed = self.check_system(window_open, cx);
         let hid_events: Vec<_> = self
             .hid
             .iter()
@@ -276,7 +339,7 @@ impl RootView {
             .collect();
         for event in hid_events {
             changed = true;
-            self.handle_hid_event(event);
+            self.handle_hid_event(event, cx);
         }
         let oled_events: Vec<_> = self
             .engine
@@ -288,18 +351,121 @@ impl RootView {
             changed |= self.tab == Tab::Oled || !matches!(event, OledEvent::Frame(_));
             self.handle_oled_event(event);
         }
+        // A connection in between would mix up two keyboards.
         if let Some(frame) = self.analog_frames.try_iter().last()
             && self.connection.is_some()
         {
-            changed = true;
+            changed |= !matches!(self.tab, Tab::Oled | Tab::Profiles | Tab::Settings);
+            self.lighting.preview.set_depths(&frame.keys);
             self.analog = Some(frame);
+            self.remember_layout(cx);
         }
+        changed |= window_open && self.animate_preview();
         if changed && window_open {
             cx.notify();
         }
     }
 
-    fn handle_hid_event(&mut self, event: HidEvent) {
+    /// Advances the lighting picture. Returns whether it has to be drawn again.
+    fn animate_preview(&mut self) -> bool {
+        let lighting = &mut self.lighting;
+        let elapsed = lighting.preview_time.elapsed();
+        if self.tab != Tab::Lighting
+            || !lighting.active
+            || !lighting.config.is_animated()
+            || elapsed < PREVIEW_INTERVAL
+        {
+            return false;
+        }
+        lighting.preview_time = Instant::now();
+        lighting
+            .preview
+            .advance(&lighting.config, elapsed.as_secs_f32());
+        true
+    }
+
+    /// Follows the state of the system. Returns whether anything visible changed.
+    fn check_system(&mut self, window_open: bool, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        let due = now >= self.next_system_check;
+        // While dark, look more often to light up again without delay.
+        if due || self.dark {
+            let dark = self
+                .profiles
+                .settings
+                .idle_minutes
+                .is_some_and(|m| system::idle_time() >= Duration::from_secs(u64::from(m) * 60));
+            if dark != self.dark {
+                self.dark = dark;
+                self.send_hid(HidCommand::SetDark(dark));
+            }
+        }
+        if !due {
+            return false;
+        }
+        self.next_system_check = now + SYSTEM_INTERVAL;
+        if !self.profiles.settings.app_rules.is_empty()
+            && let Some(program) = system::foreground_program()
+            // Looking at our own window must not switch anything.
+            && !program.eq_ignore_ascii_case(OWN_PROGRAM)
+        {
+            self.follow_program(&program, cx);
+        }
+        if window_open && self.tab == Tab::Settings {
+            self.installed_layouts = system::installed_layouts();
+        }
+        window_open && self.refresh_labels()
+    }
+
+    /// Loads the key labels again if another layout is wanted. Returns whether it was.
+    pub(super) fn refresh_labels(&mut self) -> bool {
+        let wanted = self.profiles.settings.labels;
+        let layout = wanted.unwrap_or_else(system::active_layout);
+        if layout == self.labels.layout() {
+            return false;
+        }
+        self.labels = KeyLabels::load(layout);
+        true
+    }
+
+    /// Physical layout of the keyboard as far as it is known.
+    pub(super) fn detected_layout(&self) -> Layout {
+        if let Some(frame) = &self.analog {
+            return Layout::detect(|hid| frame.key(hid).is_some());
+        }
+        let keyboards = &self.profiles.settings.keyboards;
+        let remembered = match self.real_pid() {
+            Some(pid) => keyboards.get(&pid),
+            None => keyboards.values().next(),
+        };
+        remembered
+            .and_then(|keyboard| keyboard.layout)
+            .unwrap_or_else(|| guess_layout(self.labels.layout()))
+    }
+
+    /// Layout to draw.
+    pub(super) fn layout(&self) -> Layout {
+        self.profiles
+            .settings
+            .layout
+            .unwrap_or_else(|| self.detected_layout())
+    }
+
+    /// Stores the recognized layout, so that the next start shows it right away.
+    fn remember_layout(&mut self, cx: &mut Context<Self>) {
+        let (Some(pid), layout) = (self.real_pid(), self.detected_layout()) else {
+            return;
+        };
+        let known = self.profiles.settings.keyboards.get(&pid);
+        if known.and_then(|keyboard| keyboard.layout) != Some(layout) {
+            self.change_settings(
+                |settings| settings.keyboards.entry(pid).or_default().layout = Some(layout),
+                cx,
+            );
+        }
+    }
+
+    fn handle_hid_event(&mut self, event: HidEvent, cx: &mut Context<Self>) {
         match event {
             HidEvent::Interfaces(interfaces) => self.interfaces = interfaces,
             HidEvent::Connected(connection) => {
@@ -319,6 +485,7 @@ impl RootView {
                 self.show_info(format!("Disconnected: {reason}"));
                 self.connection = None;
                 self.analog = None;
+                self.calibrated_keys = None;
             }
             HidEvent::Packet(packet) => {
                 if !self.console.paused {
@@ -327,6 +494,23 @@ impl RootView {
                     }
                     self.console.packets.push_back(packet);
                     self.console.scroll.scroll_to_bottom();
+                }
+            }
+            HidEvent::CalibrationProgress(keys) => {
+                self.calibrated_keys = Some(keys.into_iter().collect());
+            }
+            HidEvent::Calibrated {
+                pid,
+                is_mock,
+                spans,
+            } => {
+                self.calibrated_keys = None;
+                self.show_info(format!("Calibrated {} keys", spans.len()));
+                if !is_mock {
+                    self.change_settings(
+                        |settings| settings.keyboards.entry(pid).or_default().calibration = spans,
+                        cx,
+                    );
                 }
             }
             HidEvent::Info(message) => self.show_info(message),
@@ -358,92 +542,51 @@ impl RootView {
         }
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (color, text) = match &self.connection {
-            Some(connection) => (
-                if connection.interface.is_mock {
-                    theme::warning()
-                } else {
-                    theme::accent()
-                },
-                format!(
-                    "{}{}{}",
-                    connection.interface.display_name(),
-                    connection
-                        .firmware
-                        .as_ref()
-                        .map(|version| format!(", firmware {version}"))
-                        .unwrap_or_default(),
-                    if connection.interface.is_mock {
-                        " (simulated)"
-                    } else {
-                        ""
-                    }
-                ),
-            ),
-            None => (theme::danger(), "No keyboard connected".to_owned()),
-        };
-        let mocked = self.is_mocked();
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_4()
-            .px_5()
-            .py_3()
-            .border_b_1()
-            .border_color(theme::border())
-            .child(div().text_lg().child("OpenApex"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(8.0)).rounded_full().bg(color))
-                    .child(text),
-            )
-            .child(div().flex_1())
-            .child(toggle(
-                "mock",
-                "Simulated keyboard",
-                mocked,
-                true,
-                cx.listener(|this, on: &bool, _, _| {
-                    this.send_hid(if *on {
-                        HidCommand::ConnectMock
-                    } else {
-                        HidCommand::ConnectAuto
-                    });
-                }),
-            ))
-    }
-
     fn render_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hidden = if self.profiles.settings.developer {
+            0
+        } else {
+            Tab::DEVELOPER
+        };
         div()
             .flex()
+            .flex_col()
             .flex_none()
+            .w(px(170.0))
             .gap_1()
-            .px_5()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::border())
-            .children(Tab::ALL.into_iter().enumerate().map(|(i, (tab, label))| {
-                let style = if self.tab == tab {
-                    ButtonStyle::Active
-                } else {
-                    ButtonStyle::Normal
-                };
-                button(
-                    ("tab", i),
-                    label,
-                    style,
-                    true,
-                    cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        cx.notify();
-                    }),
-                )
-            }))
+            .p_2()
+            .bg(theme::chrome())
+            .children(Tab::ALL[..Tab::ALL.len() - hidden].iter().enumerate().map(
+                |(i, &(tab, label, icon))| {
+                    let active = self.tab == tab;
+                    div()
+                        .id(("tab", i))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(active, |this| this.bg(theme::raised()))
+                        .when(!active, |this| {
+                            this.text_color(theme::muted())
+                                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                        })
+                        .child(
+                            div()
+                                .font_family(ICON_FONT)
+                                .text_size(px(15.0))
+                                .when(active, |this| this.text_color(theme::accent()))
+                                .child(icon),
+                        )
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tab = tab;
+                            cx.notify();
+                        }))
+                },
+            ))
     }
 
     fn render_status(&self) -> impl IntoElement {
@@ -467,20 +610,38 @@ impl RootView {
                 div()
                     .flex_none()
                     .text_color(theme::muted())
-                    .child("Closing the window keeps OpenApex running in the tray"),
+                    .when(self.profiles.settings.close_to_tray, |this| {
+                        this.child("Closing the window keeps OpenApex running in the tray")
+                    }),
             )
     }
 }
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = &self.profiles.settings;
+        let light = match settings.theme {
+            ThemeMode::Light => true,
+            ThemeMode::Dark => false,
+            ThemeMode::System => matches!(
+                window.appearance(),
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+        };
+        theme::set(light, settings.accent);
+        if !settings.developer && matches!(self.tab, Tab::Devices | Tab::Console) {
+            self.tab = Tab::Settings;
+        }
+
         let content = match self.tab {
             Tab::Devices => self.render_devices(cx).into_any_element(),
             Tab::Oled => self.render_oled(cx).into_any_element(),
             Tab::Analog => self.render_analog(cx).into_any_element(),
             Tab::Actuation => self.render_actuation(cx).into_any_element(),
             Tab::Lighting => self.render_lighting(cx).into_any_element(),
+            Tab::Controller => self.render_controller(cx).into_any_element(),
             Tab::Profiles => self.render_profiles(cx).into_any_element(),
+            Tab::Settings => self.render_settings(cx).into_any_element(),
             Tab::Console => self.render_console(window, cx).into_any_element(),
         };
         div()
@@ -491,20 +652,33 @@ impl Render for RootView {
             .text_color(theme::text())
             .text_sm()
             .font_family("Segoe UI")
-            .child(self.render_header(cx))
-            .child(self.render_navigation(cx))
+            .child(self.render_titlebar(window, cx))
             .child(
                 div()
-                    .id(("content", self.tab as usize))
                     .flex_1()
                     .min_h_0()
-                    .p_5()
                     .flex()
-                    .flex_col()
-                    // The console scrolls its own list.
-                    .when(self.tab != Tab::Console, |this| this.overflow_y_scroll())
-                    .child(content),
+                    .child(self.render_navigation(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id(("content", self.tab as usize))
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p_5()
+                                    .flex()
+                                    .flex_col()
+                                    // The console scrolls its own list.
+                                    .when(self.tab != Tab::Console, |this| this.overflow_y_scroll())
+                                    .child(content),
+                            )
+                            .child(self.render_status()),
+                    ),
             )
-            .child(self.render_status())
     }
 }

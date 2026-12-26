@@ -1,21 +1,25 @@
-//! Per-key colors.
+//! Per-key colors and effects.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use gpui::{Context, Entity, Rgba, div, prelude::*, px, rgb};
 
-use super::components::{ButtonStyle, button, field, hint, labelled_slider, panel, slider};
+use super::components::{
+    ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle,
+};
 use super::keyboard::{KeyTile, keyboard};
 use super::root::RootView;
 use super::text_field::TextField;
 use super::theme;
+use crate::effects::{Effect, EffectRenderer, LightingConfig, PressEffect};
 use crate::hid::HidCommand;
-use crate::protocol::keys::full_rows;
-use crate::protocol::lighting::{Color, LightingConfig};
+use crate::protocol::keys::full_keys;
+use crate::protocol::lighting::Color;
 use crate::protocol::{Support, has_numpad};
 
 /// Pixels per key unit; the full-size board is 22.5 units wide.
-const UNIT: f32 = 40.0;
+pub const FULL_UNIT: f32 = 40.0;
 
 const PRESETS: [Color; 10] = [
     Color::new(255, 255, 255),
@@ -41,15 +45,20 @@ const GROUPS: [(&str, &[u8]); 3] = [
     ("Arrows", &[0x4F, 0x50, 0x51, 0x52]),
 ];
 
-/// State of the tab.
+/// State of the page.
 pub struct LightingState {
     pub config: LightingConfig,
     /// Whether the keyboard shows our colors instead of its own lighting.
     pub active: bool,
     pub selected: BTreeSet<u8>,
+    /// Whether the color controls edit the key press color instead of the keys.
+    pub editing_press: bool,
     /// Slider positions. Kept separately because grays have no hue of their own.
     pub hsv: [f32; 3],
     pub hex: Entity<TextField>,
+    /// Runs the same effects as the keyboard, for the picture on the screen.
+    pub preview: EffectRenderer,
+    pub preview_time: Instant,
 }
 
 fn rgba(color: Color) -> Rgba {
@@ -66,6 +75,9 @@ impl RootView {
     /// Color shown by the controls: that of the first selected key, or the base color.
     fn edited_color(&self) -> Color {
         let lighting = &self.lighting;
+        if lighting.editing_press {
+            return lighting.config.press.color;
+        }
         lighting
             .selected
             .first()
@@ -86,23 +98,35 @@ impl RootView {
             .update(cx, |field, cx| field.set_text(&color.to_hex(), cx));
     }
 
-    /// Colors the selected keys, or the whole keyboard if nothing is selected.
-    fn paint_keys(&mut self, color: Color, cx: &mut Context<Self>) {
-        let LightingState {
-            config, selected, ..
-        } = &mut self.lighting;
-        if selected.is_empty() {
-            config.base = color;
-            config.per_key.clear();
-        }
-        for &hid in selected.iter() {
-            config.per_key.insert(hid, color);
-        }
+    /// Changes the lighting and sends it.
+    fn edit_lighting(&mut self, change: impl FnOnce(&mut LightingConfig), cx: &mut Context<Self>) {
+        change(&mut self.lighting.config);
         self.lighting.active = true;
         self.send_hid(HidCommand::SetLighting(Box::new(
             self.lighting.config.clone(),
         )));
         cx.notify();
+    }
+
+    /// Colors the selected keys, or the whole keyboard if nothing is selected.
+    fn paint_keys(&mut self, color: Color, cx: &mut Context<Self>) {
+        let editing_press = self.lighting.editing_press;
+        let selected = self.lighting.selected.clone();
+        self.edit_lighting(
+            |config| {
+                if editing_press {
+                    config.press.color = color;
+                } else if selected.is_empty() {
+                    config.base = color;
+                    config.per_key.clear();
+                } else {
+                    config
+                        .per_key
+                        .extend(selected.into_iter().map(|hid| (hid, color)));
+                }
+            },
+            cx,
+        );
     }
 
     fn set_hsv(&mut self, channel: usize, value: f32, cx: &mut Context<Self>) {
@@ -130,10 +154,6 @@ impl RootView {
             .as_ref()
             .and_then(|connection| connection.capabilities)
             .map_or(Support::Unsupported, |capabilities| capabilities.lighting);
-        let numpad = self
-            .connection
-            .as_ref()
-            .is_none_or(|connection| has_numpad(connection.interface.pid));
         let status = if self.connection.is_none() {
             "No keyboard connected.".to_owned()
         } else if !support.is_available() {
@@ -165,6 +185,7 @@ impl RootView {
                                     true,
                                     cx.listener(move |this, _, _, cx| {
                                         this.lighting.selected = keys.iter().copied().collect();
+                                        this.lighting.editing_press = false;
                                         this.sync_color_controls(cx);
                                     }),
                                 )
@@ -183,10 +204,14 @@ impl RootView {
                     )
                     .child(keyboard(
                         &self.labels,
-                        full_rows(self.is_iso(), numpad),
-                        UNIT,
+                        full_keys(self.layout(), self.has_numpad()),
+                        FULL_UNIT,
                         |hid| {
-                            let color = lighting.config.key(hid);
+                            let color = if lighting.active {
+                                lighting.preview.color(&lighting.config, hid)
+                            } else {
+                                lighting.config.key(hid)
+                            };
                             KeyTile {
                                 color: Some((rgba(color), contrast(color))),
                                 selected: lighting.selected.contains(&hid),
@@ -198,15 +223,130 @@ impl RootView {
                             if !this.lighting.selected.remove(hid) {
                                 this.lighting.selected.insert(*hid);
                             }
+                            this.lighting.editing_press = false;
                             this.sync_color_controls(cx);
                         }),
                     )),
             )
-            .child(self.render_color_controls(support.is_available(), cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .items_start()
+                    .child(self.render_effects(cx).flex_1().min_w_0())
+                    .child(self.render_color_controls(cx).flex_1().min_w_0()),
+            )
+            .child(self.render_lighting_footer(support.is_available(), cx))
     }
 
-    fn render_color_controls(&self, supported: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Whether the connected board has a numpad; assumed if none is connected.
+    pub(super) fn has_numpad(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_none_or(|connection| has_numpad(connection.interface.pid))
+    }
+
+    fn render_effects(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let config = &self.lighting.config;
+        let (effect, press) = (config.effect, config.press);
+        let percent = |value: f32| format!("{:.0} %", value * 100.0);
+        panel("Effects")
+            .child(hint("Background"))
+            .child(segmented(
+                "effect",
+                &Effect::ALL,
+                effect.kind,
+                cx.listener(|this, kind: &Effect, _, cx| {
+                    let kind = *kind;
+                    this.edit_lighting(|config| config.effect.kind = kind, cx);
+                }),
+            ))
+            .when(effect.kind != Effect::Static, |this| {
+                this.child(labelled_slider(
+                    "Speed",
+                    percent(effect.speed),
+                    slider(
+                        "effect-speed",
+                        effect.speed,
+                        cx.listener(|this, value: &f32, _, cx| {
+                            let value = *value;
+                            this.edit_lighting(|config| config.effect.speed = value, cx);
+                        }),
+                    ),
+                ))
+                .child(toggle(
+                    "effect-reverse",
+                    "Reverse direction",
+                    effect.reverse,
+                    true,
+                    cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.edit_lighting(|config| config.effect.reverse = on, cx);
+                    }),
+                ))
+            })
+            .child(hint("When keys are pressed"))
+            .child(segmented(
+                "press-effect",
+                &PressEffect::ALL,
+                press.kind,
+                cx.listener(|this, kind: &PressEffect, _, cx| {
+                    let kind = *kind;
+                    if kind == PressEffect::None && this.lighting.editing_press {
+                        this.lighting.editing_press = false;
+                        this.sync_color_controls(cx);
+                    }
+                    this.edit_lighting(|config| config.press.kind = kind, cx);
+                }),
+            ))
+            .when(press.kind != PressEffect::None, |this| {
+                this.when(press.kind != PressEffect::Depth, |this| {
+                    this.child(labelled_slider(
+                        "Fade speed",
+                        percent(press.speed),
+                        slider(
+                            "press-speed",
+                            press.speed,
+                            cx.listener(|this, value: &f32, _, cx| {
+                                let value = *value;
+                                this.edit_lighting(|config| config.press.speed = value, cx);
+                            }),
+                        ),
+                    ))
+                })
+                .when(press.kind != PressEffect::Heatmap, |this| {
+                    this.child(toggle(
+                        "press-rainbow",
+                        "Rainbow colors",
+                        press.rainbow,
+                        true,
+                        cx.listener(|this, on: &bool, _, cx| {
+                            let on = *on;
+                            this.edit_lighting(|config| config.press.rainbow = on, cx);
+                        }),
+                    ))
+                })
+                .child(hint(
+                    "Reacts to the keys with analog switches, not to F keys, arrows or the numpad.",
+                ))
+            })
+            .child(labelled_slider(
+                "Brightness",
+                percent(config.brightness),
+                slider(
+                    "light-brightness",
+                    config.brightness,
+                    cx.listener(|this, value: &f32, _, cx| {
+                        let value = *value;
+                        this.edit_lighting(|config| config.brightness = value, cx);
+                    }),
+                ),
+            ))
+    }
+
+    fn render_color_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
         let lighting = &self.lighting;
+        let config = &lighting.config;
         let [hue, saturation, value] = lighting.hsv;
         let channel = |id: &'static str, index: usize, position: f32| {
             slider(
@@ -215,9 +355,26 @@ impl RootView {
                 cx.listener(move |this, value: &f32, _, cx| this.set_hsv(index, *value, cx)),
             )
         };
+        let has_press_color = config.needs_presses()
+            && config.press.kind != PressEffect::Heatmap
+            && !config.press.rainbow;
+        let ignored = !lighting.editing_press && !config.effect.kind.uses_key_colors();
         panel("Color")
-            .child(field(
-                "Presets",
+            .when(has_press_color || lighting.editing_press, |this| {
+                this.child(field(
+                    "Color of",
+                    segmented(
+                        "color-target",
+                        &[(false, "Keys"), (true, "Key presses")],
+                        lighting.editing_press,
+                        cx.listener(|this, press: &bool, _, cx| {
+                            this.lighting.editing_press = *press;
+                            this.sync_color_controls(cx);
+                        }),
+                    ),
+                ))
+            })
+            .child(
                 div()
                     .flex()
                     .gap_2()
@@ -236,7 +393,7 @@ impl RootView {
                                 this.show_hex(color, cx);
                             }))
                     })),
-            ))
+            )
             .child(labelled_slider(
                 "Hue",
                 format!("{:.0}°", hue * 360.0),
@@ -248,7 +405,7 @@ impl RootView {
                 channel("saturation", 1, saturation),
             ))
             .child(labelled_slider(
-                "Brightness",
+                "Value",
                 format!("{:.0} %", value * 100.0),
                 channel("brightness", 2, value),
             ))
@@ -268,21 +425,42 @@ impl RootView {
                     )
                     .child(div().w(px(110.0)).child(lighting.hex.clone())),
             ))
-            .child(
-                div().flex().child(button(
+            .when(ignored, |this| {
+                this.child(hint(
+                    "The selected background has its own colors. Key colors are used by Static, Breathing, Rain and Starlight.",
+                ))
+            })
+    }
+
+    fn render_lighting_footer(&self, supported: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.lighting.active;
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(if active {
+                button(
                     "light-release",
                     "Restore the keyboard's own lighting",
                     ButtonStyle::Normal,
-                    supported && lighting.active,
+                    supported,
                     cx.listener(|this, _, _, cx| {
                         this.lighting.active = false;
                         this.send_hid(HidCommand::ReleaseLighting);
                         cx.notify();
                     }),
-                )),
-            )
+                )
+            } else {
+                button(
+                    "light-activate",
+                    "Use these colors",
+                    ButtonStyle::Primary,
+                    supported,
+                    cx.listener(|this, _, _, cx| this.edit_lighting(|_| {}, cx)),
+                )
+            })
             .child(hint(
-                "Changes are shown immediately and are not stored on the keyboard. OpenApex remembers them and sends them again after a reconnect or restart.",
+                "Nothing is stored on the keyboard. OpenApex sends the colors again after a reconnect or restart.",
             ))
     }
 }

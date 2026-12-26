@@ -110,8 +110,8 @@ pub fn toggle(
                 .rounded_full()
                 .flex()
                 .when(on, |this| this.justify_end())
-                .bg(if on { theme::accent() } else { theme::hover() })
-                .child(div().size(px(14.0)).rounded_full().bg(theme::text())),
+                .bg(if on { theme::accent() } else { theme::muted() })
+                .child(div().size(px(14.0)).rounded_full().bg(theme::knob())),
         )
         .child(label.into())
         .map(|this| {
@@ -178,7 +178,9 @@ pub fn slider(
                 .ml(px(-7.0))
                 .size(px(14.0))
                 .rounded_full()
-                .bg(theme::text()),
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::knob()),
         )
         .on_mouse_down(MouseButton::Left, {
             let on_change = Rc::clone(&on_change);
@@ -204,7 +206,7 @@ pub fn labelled_slider(label: &'static str, value: String, slider: impl IntoElem
         .child(
             div()
                 .flex_none()
-                .w(px(110.0))
+                .w(px(120.0))
                 .text_color(theme::muted())
                 .child(label),
         )

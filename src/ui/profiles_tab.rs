@@ -14,7 +14,8 @@ use super::theme;
 use crate::hid::HidCommand;
 use crate::oled::engine::OledCommand;
 use crate::profile::{
-    ActuationSection, AppSettings, LightingSection, OledSection, Profile, Store, with_extension,
+    ActuationSection, AppRule, AppSettings, LightingSection, OledSection, Profile, Store,
+    with_extension,
 };
 
 /// Changes are written this often, so that they also survive a shutdown of Windows.
@@ -31,6 +32,15 @@ pub struct ProfileState {
     next_autosave: Instant,
     /// Why the wanted settings could not be restored.
     pub startup_error: Option<String>,
+    /// Set while a program's profile replaces the normal settings.
+    rule: Option<ActiveRule>,
+}
+
+/// The settings to return to when the program is no longer in the foreground.
+struct ActiveRule {
+    program: String,
+    settings: Profile,
+    current: Option<(PathBuf, Profile)>,
 }
 
 impl ProfileState {
@@ -42,7 +52,13 @@ impl ProfileState {
             session: None,
             next_autosave: Instant::now() + AUTOSAVE_INTERVAL,
             startup_error: None,
+            rule: None,
         }
+    }
+
+    /// Folder with the application's own files.
+    pub fn dir(&self) -> &Path {
+        self.store.dir()
     }
 }
 
@@ -103,6 +119,7 @@ impl RootView {
                 fps_cap: oled.fps_cap,
                 convert: oled.convert,
             }),
+            controller: Some(self.controller.config.clone()),
         }
     }
 
@@ -125,8 +142,16 @@ impl RootView {
             self.applied_actuation = section.apply.then(|| section.config.clone());
             self.send_applied_actuation();
         }
-        if let Some(section) = &profile.oled {
+        // Unchanged content keeps playing instead of starting again.
+        if profile.oled != self.snapshot(cx).oled
+            && let Some(section) = &profile.oled
+        {
             self.apply_oled(section, cx);
+        }
+        if let Some(config) = &profile.controller {
+            self.controller.config = config.clone();
+            self.controller.selected.clear();
+            self.controller_changed(cx);
         }
         cx.notify();
     }
@@ -189,7 +214,10 @@ impl RootView {
 
     /// Writes the session file if anything changed.
     pub(super) fn save_session(&mut self, cx: &mut Context<Self>) {
-        let session = self.snapshot(cx);
+        let session = match &self.profiles.rule {
+            Some(rule) => rule.settings.clone(),
+            None => self.snapshot(cx),
+        };
         if self.profiles.session.as_ref() == Some(&session) {
             return;
         }
@@ -206,6 +234,50 @@ impl RootView {
         if now >= self.profiles.next_autosave {
             self.profiles.next_autosave = now + AUTOSAVE_INTERVAL;
             self.save_session(cx);
+        }
+    }
+
+    /// Loads a profile on behalf of the user and reports problems.
+    pub(super) fn open_requested(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = self.open_profile(path, cx) {
+            self.show_error(format!("{error:#}"));
+        }
+        cx.notify();
+    }
+
+    /// Switches to the profile of the program in the foreground, and back.
+    pub(super) fn follow_program(&mut self, program: &str, cx: &mut Context<Self>) {
+        let active = self.profiles.rule.as_ref().map(|rule| &rule.program);
+        if active.is_some_and(|active| active.eq_ignore_ascii_case(program)) {
+            return;
+        }
+        let rule = self
+            .profiles
+            .settings
+            .app_rules
+            .iter()
+            .find(|rule| rule.program.eq_ignore_ascii_case(program))
+            .cloned();
+        match (rule, self.profiles.rule.take()) {
+            (Some(rule), previous) => {
+                // From one program to another, still return to the original settings.
+                let (settings, current) = match previous {
+                    Some(previous) => (previous.settings, previous.current),
+                    None => (self.snapshot(cx), self.profiles.current.clone()),
+                };
+                self.profiles.rule = Some(ActiveRule {
+                    program: rule.program,
+                    settings,
+                    current,
+                });
+                self.open_requested(rule.profile, cx);
+            }
+            (None, Some(previous)) => {
+                self.apply_profile(&previous.settings, cx);
+                self.profiles.current = previous.current;
+                self.show_info(format!("{} is no longer in front", previous.program));
+            }
+            (None, None) => {}
         }
     }
 
@@ -299,6 +371,7 @@ impl RootView {
             .gap_4()
             .child(self.render_current_profile(cx))
             .child(self.render_startup(cx))
+            .child(self.render_rules(cx))
     }
 
     fn render_current_profile(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -333,11 +406,7 @@ impl RootView {
                         cx.listener(|_, _, _, cx| {
                             Self::pick_file(
                                 "Open profile",
-                                |this, path, cx| {
-                                    if let Err(error) = this.open_profile(path, cx) {
-                                        this.show_error(format!("{error:#}"));
-                                    }
-                                },
+                                |this, path, cx| this.open_requested(path, cx),
                                 cx,
                             );
                         }),
@@ -366,8 +435,84 @@ impl RootView {
                     )),
             )
             .child(hint(
-                "A profile contains colors, actuation and OLED settings. GIFs are referenced by their path, not embedded.",
+                "A profile contains colors, effects, actuation, controller and OLED settings. GIFs are referenced by their path, not embedded.",
             ))
+    }
+
+    fn render_rules(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.profiles.current.as_ref().map(|(path, _)| path.clone());
+        let active = self.profiles.rule.as_ref().map(|rule| &rule.program);
+        panel("Programs")
+            .child(hint(
+                "Uses a profile while a program is in the foreground and returns to the previous settings afterwards. Changes made in between are only kept if you save them to the profile.",
+            ))
+            .children(
+                self.profiles
+                    .settings
+                    .app_rules
+                    .iter()
+                    .enumerate()
+                    .map(|(i, rule)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(button(
+                                ("rule-remove", i),
+                                "Remove",
+                                ButtonStyle::Normal,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.change_settings(
+                                        |settings| {
+                                            settings.app_rules.remove(i);
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(rule.program.clone())
+                            .child(
+                                div()
+                                    .text_color(theme::muted())
+                                    .child(format!("uses {}", file_name(&rule.profile))),
+                            )
+                            .when(active == Some(&rule.program), |this| {
+                                this.child(div().text_color(theme::accent()).child("active"))
+                            })
+                    }),
+            )
+            .child(div().flex().child(button(
+                "rule-add",
+                "Use the open profile for a program...",
+                ButtonStyle::Normal,
+                current.is_some(),
+                cx.listener(move |_, _, _, cx| {
+                    let Some(profile) = current.clone() else {
+                        return;
+                    };
+                    Self::pick_file(
+                        "Choose program",
+                        move |this, path, cx| {
+                            let program = file_name(&path);
+                            if !program.to_ascii_lowercase().ends_with(".exe") {
+                                this.show_error("Choose the .exe file of the program");
+                                return;
+                            }
+                            this.change_settings(
+                                |settings| {
+                                    settings
+                                        .app_rules
+                                        .retain(|r| !r.program.eq_ignore_ascii_case(&program));
+                                    settings.app_rules.push(AppRule { program, profile });
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    );
+                }),
+            )))
     }
 
     fn render_startup(&self, cx: &mut Context<Self>) -> impl IntoElement {

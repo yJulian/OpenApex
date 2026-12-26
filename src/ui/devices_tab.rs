@@ -2,7 +2,7 @@
 
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
-use super::components::{ButtonStyle, button, hint, panel};
+use super::components::{ButtonStyle, button, hint, panel, toggle};
 use super::root::RootView;
 use super::theme;
 use crate::hid::{HidCommand, InterfaceInfo};
@@ -16,7 +16,7 @@ impl RootView {
             .gap_4()
             .child(self.render_connection())
             .child(
-                panel("SteelSeries HID interfaces")
+                panel("HID interfaces")
                     .child(
                         div()
                             .flex()
@@ -29,8 +29,28 @@ impl RootView {
                                 true,
                                 cx.listener(|this, _, _, _| this.send_hid(HidCommand::Rescan)),
                             ))
-                            .child(hint(
-                                "Vendor 0x1038. The command collection is usage page 0xFFC0, usage 0x0001.",
+                            .child(toggle(
+                                "all-interfaces",
+                                "Show interfaces used by Windows",
+                                self.show_all_interfaces,
+                                true,
+                                cx.listener(|this, on: &bool, _, cx| {
+                                    this.show_all_interfaces = *on;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle(
+                                "mock",
+                                "Simulated keyboard",
+                                self.is_mocked(),
+                                true,
+                                cx.listener(|this, on: &bool, _, _| {
+                                    this.send_hid(if *on {
+                                        HidCommand::ConnectMock
+                                    } else {
+                                        HidCommand::ConnectAuto
+                                    });
+                                }),
                             )),
                     )
                     .when(self.interfaces.is_empty(), |this| {
@@ -44,6 +64,9 @@ impl RootView {
                         self.interfaces
                             .iter()
                             .enumerate()
+                            .filter(|(_, interface)| {
+                                self.show_all_interfaces || interface.is_openable()
+                            })
                             .map(|(i, interface)| self.render_interface(i, interface, cx)),
                     ),
             )
@@ -72,10 +95,11 @@ impl RootView {
                 )
         };
         card.child(format!(
-            "{} (PID 0x{:04X}), {}",
+            "{} (PID 0x{:04X}), {}, firmware {}",
             connection.interface.display_name(),
             connection.interface.pid,
             connection.protocol.unwrap_or("raw access only"),
+            connection.firmware.as_deref().unwrap_or("unknown"),
         ))
         .when_some(connection.capabilities, |this, caps| {
             this.child(

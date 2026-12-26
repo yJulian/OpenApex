@@ -13,12 +13,13 @@
 use std::time::{Duration, Instant};
 
 use openapex::analog::ChannelSink;
+use openapex::effects::LightingConfig;
 use openapex::hid::mock::MockInput;
 use openapex::hid::worker::HidWorker;
 use openapex::hid::{HidCommand, HidEvent};
 use openapex::oled::widgets::render_text;
 use openapex::protocol::keys::key_name;
-use openapex::protocol::lighting::{Color, LightingConfig};
+use openapex::protocol::lighting::Color;
 
 fn main() {
     env_logger::init();

@@ -190,6 +190,17 @@ impl RootView {
                                 }),
                             ))
                             .child(toggle(
+                                "capture-effects",
+                                "Lighting effects",
+                                console.capture.effects,
+                                true,
+                                cx.listener(|this, on: &bool, _, cx| {
+                                    this.console.capture.effects = *on;
+                                    this.send_hid(HidCommand::SetCapture(this.console.capture));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle(
                                 "capture-analog",
                                 "Sensor polling",
                                 console.capture.analog,
