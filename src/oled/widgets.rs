@@ -98,10 +98,15 @@ fn draw_bar(frame: &mut FrameBuffer, x: i32, y: i32, width: u32, share: f32) {
         .draw(frame);
 }
 
+fn format_time(now: &DateTime<Local>, seconds: bool) -> String {
+    now.format(if seconds { "%H:%M:%S" } else { "%H:%M" })
+        .to_string()
+}
+
 /// Clock on top, CPU and RAM bars below.
-pub fn render_system(now: &DateTime<Local>, stats: &SystemStats) -> FrameBuffer {
+pub fn render_system(now: &DateTime<Local>, seconds: bool, stats: &SystemStats) -> FrameBuffer {
     let mut frame = FrameBuffer::new();
-    let time = now.format("%H:%M:%S").to_string();
+    let time = format_time(now, seconds);
     let date = now.format("%d %b").to_string();
     draw_text(&mut frame, &time, (0, 0), &FONT_9X15_BOLD, Alignment::Left);
     draw_text(&mut frame, &date, (127, 4), &FONT_5X8, Alignment::Right);
@@ -129,10 +134,10 @@ pub fn render_system(now: &DateTime<Local>, stats: &SystemStats) -> FrameBuffer 
 }
 
 /// Large centered clock with the date.
-pub fn render_clock(now: &DateTime<Local>) -> FrameBuffer {
+pub fn render_clock(now: &DateTime<Local>, seconds: bool) -> FrameBuffer {
     let mut frame = FrameBuffer::new();
     let center = WIDTH as i32 / 2;
-    let time = now.format("%H:%M:%S").to_string();
+    let time = format_time(now, seconds);
     let date = now.format("%a %d %b %Y").to_string();
     draw_text(
         &mut frame,
@@ -223,7 +228,7 @@ mod tests {
                 used_gib: 8.0,
                 total_gib: 16.0,
             };
-            render_system(&noon(), &stats)
+            render_system(&noon(), true, &stats)
         };
         let filled = |frame: &FrameBuffer| (21..95).filter(|&x| frame.get(x, 21)).count();
         assert_eq!(filled(&render(0.0)), 0);
@@ -247,7 +252,19 @@ mod tests {
     }
 
     #[test]
-    fn clock_is_not_blank() {
-        assert!(render_clock(&noon()).lit_pixels() > 100);
+    fn clock_is_centered_with_and_without_seconds() {
+        // The same digit at both ends, so that the picture is as wide on both sides.
+        let time = Local.with_ymd_and_hms(2026, 1, 2, 8, 8, 8).unwrap();
+        let margins = |seconds| {
+            let frame = render_clock(&time, seconds);
+            // Only the rows of the time, not those of the date.
+            let lit = |x: &usize| (4..24).any(|y| frame.get(*x, y));
+            let left = (0..WIDTH).find(lit).unwrap();
+            let right = WIDTH - 1 - (0..WIDTH).rev().find(lit).unwrap();
+            assert!(left.abs_diff(right) <= 2, "{left} {right}");
+            left
+        };
+        // Three characters less, half of them on each side.
+        assert_eq!(margins(false), margins(true) + 15);
     }
 }

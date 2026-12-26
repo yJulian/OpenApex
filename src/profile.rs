@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::analog::calibration::Spans;
-use crate::effects::LightingConfig;
+use crate::effects::{BrokenLeds, LightingConfig};
 use crate::gamepad::ControllerConfig;
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::OledSource;
@@ -76,6 +76,8 @@ pub struct OledSection {
     pub send_to_keyboard: bool,
     pub source: OledSource,
     pub text: String,
+    /// Show seconds wherever the time is shown.
+    pub clock_seconds: bool,
     /// The GIF itself is not embedded.
     pub gif: Option<PathBuf>,
     #[serde(rename = "loop")]
@@ -92,6 +94,7 @@ impl Default for OledSection {
             send_to_keyboard: true,
             source: OledSource::default(),
             text: "OpenApex".into(),
+            clock_seconds: true,
             gif: None,
             looping: true,
             speed: 1.0,
@@ -201,6 +204,9 @@ pub struct KeyboardSettings {
     pub layout: Option<Layout>,
     #[serde(with = "hid_keys")]
     pub calibration: Spans,
+    /// LEDs the user marked as broken.
+    #[serde(with = "hid_keys")]
+    pub broken_leds: BrokenLeds,
 }
 
 /// Loads a profile while a program is in the foreground.
@@ -433,6 +439,7 @@ pub(crate) mod hid_keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::BrokenLed;
     use crate::protocol::lighting::Color;
 
     /// A fresh directory that is removed afterwards.
@@ -552,6 +559,13 @@ mod tests {
                 KeyboardSettings {
                     layout: Some(Layout::Iso),
                     calibration: Spans::from([(0x1A, 2500)]),
+                    broken_leds: BrokenLeds::from([(
+                        0x04,
+                        BrokenLed {
+                            red: true,
+                            ..Default::default()
+                        },
+                    )]),
                 },
             )]),
             ..Default::default()

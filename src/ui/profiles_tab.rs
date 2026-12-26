@@ -114,6 +114,7 @@ impl RootView {
                 send_to_keyboard: oled.streaming,
                 source: oled.source,
                 text: self.oled_text.read(cx).text().to_owned(),
+                clock_seconds: oled.clock_seconds,
                 gif: oled.gif_path.clone(),
                 looping: oled.looping,
                 speed: oled.speed,
@@ -162,6 +163,7 @@ impl RootView {
         let oled = &mut self.oled;
         oled.streaming = section.send_to_keyboard;
         oled.source = section.source;
+        oled.clock_seconds = section.clock_seconds;
         oled.looping = section.looping;
         oled.speed = section.speed;
         oled.fps_cap = section.fps_cap;
@@ -176,6 +178,7 @@ impl RootView {
         if stopped {
             self.send_hid(HidCommand::ReleaseOled);
         }
+        self.send_oled(OledCommand::SetClockSeconds(section.clock_seconds));
         self.send_oled(OledCommand::SetConvert(section.convert));
         self.send_oled(OledCommand::SetLooping(section.looping));
         self.send_oled(OledCommand::SetSpeed(section.speed));

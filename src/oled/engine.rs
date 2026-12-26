@@ -45,6 +45,8 @@ pub enum OledSource {
 pub enum OledCommand {
     SetSource(OledSource),
     SetText(String),
+    /// Whether the clock shows seconds.
+    SetClockSeconds(bool),
     LoadGif {
         path: PathBuf,
         /// Switch to the GIF once it is loaded.
@@ -150,6 +152,7 @@ struct Engine {
     own_commands: Sender<OledCommand>,
     source: OledSource,
     text: String,
+    clock_seconds: bool,
     convert: ConvertOptions,
     clip: Option<(ConvertedClip, Playback)>,
     /// Identifies the most recent load so that a slow, superseded decode is discarded.
@@ -182,6 +185,7 @@ impl Engine {
             own_commands,
             source: OledSource::default(),
             text: "OpenApex".into(),
+            clock_seconds: true,
             convert: ConvertOptions::default(),
             clip: None,
             load_id: 0,
@@ -230,6 +234,7 @@ impl Engine {
         match command {
             OledCommand::SetSource(source) => self.source = source,
             OledCommand::SetText(text) => self.text = text,
+            OledCommand::SetClockSeconds(seconds) => self.clock_seconds = seconds,
             OledCommand::ClearGif => {
                 self.load_id += 1;
                 self.clip = None;
@@ -374,9 +379,9 @@ impl Engine {
             let frame = match self.source {
                 OledSource::System => {
                     self.stats = self.sampler.sample();
-                    widgets::render_system(&clock, &self.stats)
+                    widgets::render_system(&clock, self.clock_seconds, &self.stats)
                 }
-                OledSource::Clock => widgets::render_clock(&clock),
+                OledSource::Clock => widgets::render_clock(&clock, self.clock_seconds),
                 OledSource::Text | OledSource::Gif => widgets::render_text(&self.text),
             };
             self.present(frame, now);

@@ -26,14 +26,16 @@ impl RootView {
                     .child(oled_preview(&self.oled.frame, 5.0))
                     .child(self.render_source(cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .items_start()
-                    .child(self.render_player(cx).flex_1())
-                    .child(self.render_conversion(cx).flex_1()),
-            )
+            .when(self.oled.source == OledSource::Gif, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .items_start()
+                        .child(self.render_player(cx).flex_1())
+                        .child(self.render_conversion(cx).flex_1()),
+                )
+            })
     }
 
     fn render_source(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -59,6 +61,22 @@ impl RootView {
             .when(oled.source == OledSource::Text, |this| {
                 this.child(self.oled_text.clone())
             })
+            .when(
+                matches!(oled.source, OledSource::System | OledSource::Clock),
+                |this| {
+                    this.child(toggle(
+                        "clock-seconds",
+                        "Show seconds",
+                        oled.clock_seconds,
+                        true,
+                        cx.listener(|this, on: &bool, _, cx| {
+                            this.oled.clock_seconds = *on;
+                            this.send_oled(OledCommand::SetClockSeconds(*on));
+                            cx.notify();
+                        }),
+                    ))
+                },
+            )
             .child(toggle(
                 "streaming",
                 "Send to keyboard",

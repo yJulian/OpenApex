@@ -19,10 +19,11 @@ use chrono::{DateTime, Local};
 use crate::analog::AnalogSink;
 use crate::analog::calibration::Spans;
 use crate::audio::Levels;
-use crate::effects::{Indicator, LightingConfig};
+use crate::effects::{BrokenLeds, Indicator, LightingConfig};
 use crate::key_events::KeyEvent;
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
+use crate::protocol::lighting::Color;
 use crate::protocol::{
     COMMAND_USAGE, COMMAND_USAGE_PAGE, Capabilities, HidReport, ReportKind, model_name, profile_for,
 };
@@ -165,6 +166,10 @@ pub enum HidCommand {
     SetLevels(Levels),
     /// Colors set by other programs, shown even without own lighting.
     SetRemoteColors(KeyColors),
+    /// LEDs of the connected keyboard that the effects should avoid.
+    SetBrokenLeds(BrokenLeds),
+    /// Lights every key in this color, on top of everything else; `None` ends the test.
+    TestLeds(Option<Color>),
     /// Returns to the lighting stored on the keyboard.
     ReleaseLighting,
     /// Turns the display and our lighting dark, or back on.

@@ -122,6 +122,8 @@ struct Worker {
     /// `lighting` has not reached the current device yet.
     lighting_dirty: bool,
     next_lighting: Instant,
+    /// Color of all keys while the user looks for broken LEDs.
+    led_test: Option<Color>,
     effects: EffectRenderer,
     effects_time: Instant,
     /// Key events from Windows, while an effect on a real keyboard needs them.
@@ -155,6 +157,7 @@ impl Worker {
             lighting: None,
             lighting_dirty: false,
             next_lighting: Instant::now(),
+            led_test: None,
             effects: EffectRenderer::default(),
             effects_time: Instant::now(),
             keys: None,
@@ -211,10 +214,15 @@ impl Worker {
             self.step();
         }
         self.release_oled();
+        if self.led_test.take().is_some() {
+            self.refresh_lighting();
+        }
         // Static colors may stay, but an animation would freeze.
         let animated = self.lighting.as_ref().is_some_and(|c| c.is_animated());
         if animated || !self.effects.live.remote.is_empty() {
             self.release_lighting();
+        } else if self.lighting_dirty {
+            self.show_lighting(true);
         }
         self.hub.end_stream();
     }
@@ -456,20 +464,21 @@ impl Worker {
             HidCommand::SetRemoteColors(colors) if colors == self.effects.live.remote => {}
             HidCommand::SetRemoteColors(colors) => {
                 self.effects.live.remote = colors;
-                if self.shows_colors() {
-                    self.lighting_dirty = true;
-                } else {
-                    self.release_lighting();
-                }
+                self.refresh_lighting();
+            }
+            HidCommand::SetBrokenLeds(broken) => {
+                self.effects.live.broken = broken;
+                self.lighting_dirty |= self.lighting.is_some();
+            }
+            HidCommand::TestLeds(color) if color == self.led_test => {}
+            HidCommand::TestLeds(color) => {
+                self.led_test = color;
+                self.refresh_lighting();
             }
             HidCommand::ReleaseLighting => {
                 self.lighting = None;
                 self.release_keys();
-                if self.shows_colors() {
-                    self.lighting_dirty = true;
-                } else {
-                    self.release_lighting();
-                }
+                self.refresh_lighting();
             }
             HidCommand::SendRaw(report) => {
                 if let Err(error) = self.transmit(&report, PacketOrigin::User) {
@@ -627,7 +636,16 @@ impl Worker {
 
     /// Whether the keyboard shows our colors instead of its own lighting.
     fn shows_colors(&self) -> bool {
-        self.lighting.is_some() || !self.effects.live.remote.is_empty()
+        self.lighting.is_some() || !self.effects.live.remote.is_empty() || self.led_test.is_some()
+    }
+
+    /// Shows our colors again, or the keyboard's own lighting if there are none any more.
+    fn refresh_lighting(&mut self) {
+        if self.shows_colors() {
+            self.lighting_dirty = true;
+        } else {
+            self.release_lighting();
+        }
     }
 
     /// Returns to the keyboard's own lighting.
@@ -660,6 +678,8 @@ impl Worker {
         self.effects.advance(config, elapsed);
         let report = if self.dark {
             commands.encode(|_| Color::default())
+        } else if let Some(color) = self.led_test {
+            commands.encode(|_| color)
         } else {
             commands.encode(|hid| self.effects.color(config, hid))
         };
@@ -1115,6 +1135,32 @@ mod tests {
         assert_eq!(frame[3..11], [0x04, 255, 0, 0, 0x05, 0, 0, 0]);
         worker.send(HidCommand::SetRemoteColors(Default::default()));
         assert_eq!(next()[1], 0x3B);
+    }
+
+    #[test]
+    fn led_test_covers_the_lighting_and_ends() {
+        let (worker, _input) = mocked();
+        let next = || {
+            wait_for(&worker, |event| match event {
+                HidEvent::Packet(packet) if packet.outgoing && packet.bytes[1] != 0x90 => {
+                    Some(packet.bytes)
+                }
+                _ => None,
+            })
+        };
+        let green = Color::new(0, 255, 0);
+        worker.send(HidCommand::TestLeds(Some(green)));
+        assert_eq!(next()[3..7], [0x04, 0, 255, 0]);
+        // Without own lighting, that of the keyboard comes back.
+        worker.send(HidCommand::TestLeds(None));
+        assert_eq!(next()[1], 0x3B);
+
+        worker.send(HidCommand::SetLighting(Box::default()));
+        assert_eq!(next()[4..7], [255, 255, 255]);
+        worker.send(HidCommand::TestLeds(Some(green)));
+        assert_eq!(next()[4..7], [0, 255, 0]);
+        worker.send(HidCommand::TestLeds(None));
+        assert_eq!(next()[4..7], [255, 255, 255]);
     }
 
     #[test]

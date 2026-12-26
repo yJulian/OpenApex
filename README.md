@@ -110,6 +110,14 @@ Calibrate keys* measures each key: press every key firmly once, then finish. Ful
 slightly before the measured end, so that 100 % is always possible. The result is stored on the computer
 per keyboard model, not on the keyboard, and also applies to the virtual controller.
 
+## Broken LEDs
+
+Single red, green or blue LEDs of these keyboards fail over time, and purple on such a key becomes plain
+blue. *Lighting > Check LEDs* lights all keys red, green and blue in turn; click the keys that stay
+dark. Starlight, Rain, Music and the key press effects then leave out a key whose color needs a broken LED.
+Effects that light all keys, such as the rainbows, and key presses in rainbow colors are not changed. The marks are stored on
+the computer per keyboard model, not in profiles.
+
 ## Virtual controller
 
 Install the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, open *Controller*, pick a
@@ -177,6 +185,7 @@ Profiles are JSON files with the extension `.openapex`:
     "send_to_keyboard": true,
     "source": "gif",
     "text": "OpenApex",
+    "clock_seconds": true,
     "gif": "C:\\gifs\\cat.gif",
     "loop": true,
     "speed": 1.0,
@@ -198,6 +207,7 @@ Profiles are JSON files with the extension `.openapex`:
   consent is stored on your computer, never in a profile.
 - `source` is `system`, `clock`, `text` or `gif`; `scale` is `fit`, `crop` or `stretch`; `mono` is
   `threshold` or `floyd_steinberg`. `fps_cap: null` turns the cap off.
+- `clock_seconds` applies to `system` and `clock`.
 - GIFs are referenced by path, not embedded.
 
 A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` instead of being overwritten.

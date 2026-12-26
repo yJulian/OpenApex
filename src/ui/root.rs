@@ -20,7 +20,7 @@ use super::titlebar::ICON_FONT;
 use super::{LaunchOptions, theme};
 use crate::analog::{AnalogFrame, ChannelSink};
 use crate::audio::{self, AudioCapture};
-use crate::effects::{Effect, EffectRenderer, Indicator, LightingConfig, Live};
+use crate::effects::{BrokenLeds, Effect, EffectRenderer, Indicator, LightingConfig, Live};
 use crate::gamepad::{ControllerConfig, Gamepad};
 use crate::hid::mock::MockInput;
 use crate::hid::worker::HidWorker;
@@ -109,6 +109,7 @@ enum Level {
 /// UI-side copy of the OLED settings. The engine is told about every change.
 pub struct OledState {
     pub source: OledSource,
+    pub clock_seconds: bool,
     pub convert: ConvertOptions,
     pub playing: bool,
     pub looping: bool,
@@ -247,6 +248,7 @@ impl RootView {
             mock_key: 0x1A,
             oled: OledState {
                 source: OledSource::default(),
+                clock_seconds: true,
                 convert: ConvertOptions::default(),
                 playing: true,
                 looping: true,
@@ -273,6 +275,8 @@ impl RootView {
                 preview: EffectRenderer::default(),
                 preview_time: Instant::now(),
                 preview_still: false,
+                broken: BrokenLeds::new(),
+                test: None,
             },
             controller: ControllerState {
                 gamepad: Some(gamepad),
@@ -374,6 +378,11 @@ impl RootView {
         if polling != self.polling {
             self.polling = polling;
             self.send_hid(HidCommand::SetAnalogPolling(polling));
+        }
+
+        // The color of the test must not stay on when nobody sees how to end it.
+        if self.lighting.test.is_some() && !(window_open && self.tab == Tab::Lighting) {
+            self.set_led_test(None, cx);
         }
 
         self.autosave(cx);
@@ -507,6 +516,7 @@ impl RootView {
                 .as_ref()
                 .map(RemoteServer::colors)
                 .unwrap_or_default(),
+            broken: self.lighting.broken.clone(),
         }
     }
 
@@ -639,6 +649,7 @@ impl RootView {
                 ));
                 self.connection = Some(connection);
                 self.analog = None;
+                self.load_broken_leds();
                 self.send_applied_actuation();
                 // Do not let the message above hide this.
                 if let Some(error) = self.profiles.startup_error.clone() {
@@ -650,6 +661,7 @@ impl RootView {
                 self.connection = None;
                 self.analog = None;
                 self.calibrated_keys = None;
+                self.set_led_test(None, cx);
                 self.lighting.preview.release_keys();
             }
             HidEvent::Key(event) => self.lighting.preview.key_event(event),
@@ -820,7 +832,10 @@ impl Render for RootView {
             Tab::Oled => self.render_oled(cx).into_any_element(),
             Tab::Analog => self.render_analog(cx).into_any_element(),
             Tab::Actuation => self.render_actuation(cx).into_any_element(),
-            Tab::Lighting => self.render_lighting(cx).into_any_element(),
+            Tab::Lighting => match self.lighting.test {
+                Some(channel) => self.render_led_test(channel, cx).into_any_element(),
+                None => self.render_lighting(cx).into_any_element(),
+            },
             Tab::Controller => self.render_controller(cx).into_any_element(),
             Tab::Profiles => self.render_profiles(cx).into_any_element(),
             Tab::Settings => self.render_settings(cx).into_any_element(),

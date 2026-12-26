@@ -173,6 +173,65 @@ pub struct IndicatorKey {
     pub color: Color,
 }
 
+/// One of the three LEDs below a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl Channel {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Red, "Red"),
+        (Self::Green, "Green"),
+        (Self::Blue, "Blue"),
+    ];
+
+    /// The color that lights only this LED.
+    pub fn color(self) -> Color {
+        match self {
+            Self::Red => Color::new(255, 0, 0),
+            Self::Green => Color::new(0, 255, 0),
+            Self::Blue => Color::new(0, 0, 255),
+        }
+    }
+}
+
+/// Which LEDs of a key do not work any more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrokenLed {
+    pub red: bool,
+    pub green: bool,
+    pub blue: bool,
+}
+
+impl BrokenLed {
+    pub fn channel(&mut self, channel: Channel) -> &mut bool {
+        match channel {
+            Channel::Red => &mut self.red,
+            Channel::Green => &mut self.green,
+            Channel::Blue => &mut self.blue,
+        }
+    }
+
+    /// Whether a color still looks right. Small shares of a broken LED are not missed.
+    fn can_show(self, color: Color) -> bool {
+        let max = u16::from(color.r.max(color.g).max(color.b));
+        [
+            (self.red, color.r),
+            (self.green, color.g),
+            (self.blue, color.b),
+        ]
+        .into_iter()
+        .all(|(broken, level)| !broken || u16::from(level) * 8 < max || level == 0)
+    }
+}
+
+/// Broken LEDs by HID usage code. Belongs to a keyboard, not to a profile.
+pub type BrokenLeds = BTreeMap<u8, BrokenLed>;
+
 /// Everything that determines the colors of the board.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -353,6 +412,8 @@ pub struct Live {
     pub levels: Levels,
     /// Colors set by other programs.
     pub remote: KeyColors,
+    /// Keys stay dark in effects that light only some keys if their color cannot be mixed.
+    pub broken: BrokenLeds,
 }
 
 /// State of the running animation.
@@ -472,10 +533,25 @@ impl EffectRenderer {
         dim(color, config.brightness)
     }
 
+    fn can_show(&self, hid: u8, color: Color) -> bool {
+        self.live
+            .broken
+            .get(&hid)
+            .is_none_or(|led| led.can_show(color))
+    }
+
     fn background(&self, config: &LightingConfig, hid: u8) -> Color {
         let (x, y) = POSITIONS[usize::from(hid)];
         let (seed, time) = (i32::from(hid), self.time);
         let own = config.key(hid);
+        // For effects in which a dark key does not stand out, but one in a wrong color does.
+        let or_dark = |color: Color| {
+            if self.can_show(hid, color) {
+                color
+            } else {
+                Color::default()
+            }
+        };
         match config.effect.kind {
             Effect::Static => own,
             Effect::Breathing => dim(own, 0.52 - 0.48 * (time * TAU * 0.25).cos()),
@@ -518,12 +594,12 @@ impl EffectRenderer {
                 } else {
                     (1.0 - behind / 3.5).max(0.0)
                 };
-                dim(own, 0.04 + 0.96 * level * level)
+                dim(or_dark(own), 0.04 + 0.96 * level * level)
             }
             Effect::Starlight => {
                 let twinkle = noise(seed, time * 0.9);
                 let level = ((twinkle - 0.62) / 0.38).clamp(0.0, 1.0);
-                dim(own, 0.05 + 0.95 * level)
+                dim(or_dark(own), 0.05 + 0.95 * level)
             }
             Effect::Music => {
                 let place = if config.effect.reverse {
@@ -535,7 +611,7 @@ impl EffectRenderer {
                 let height = self.live.levels[band.min(BANDS - 1)] * BOARD.1;
                 // The top key of a bar is dimmed to show parts of a row.
                 let level = (height - (BOARD.1 - y) + 0.5).clamp(0.0, 1.0);
-                dim(config.tint(place * 0.85), level)
+                dim(or_dark(config.tint(place * 0.85)), level)
             }
         }
     }
@@ -552,6 +628,10 @@ impl EffectRenderer {
             }
         };
         let (x, y) = POSITIONS[i];
+        let one_color = !press.rainbow && press.kind != PressEffect::Heatmap;
+        if one_color && !self.can_show(hid, press.color) {
+            return (press.color, 0.0);
+        }
         match press.kind {
             PressEffect::None => (press.color, 0.0),
             PressEffect::Fade => (own(x / BOARD.0), self.glow[i]),
@@ -744,6 +824,58 @@ mod tests {
             serde_json::from_str::<LightingConfig>(&json).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn broken_leds_only_rule_out_colors_that_need_them() {
+        let no_red = BrokenLed {
+            red: true,
+            ..Default::default()
+        };
+        assert!(!no_red.can_show(Color::new(140, 0, 255)));
+        assert!(!no_red.can_show(Color::new(255, 0, 0)));
+        assert!(!no_red.can_show(Color::new(2, 2, 2)));
+        assert!(no_red.can_show(Color::new(0, 120, 255)));
+        assert!(no_red.can_show(Color::new(10, 0, 255)));
+        assert!(no_red.can_show(Color::default()));
+        assert!(BrokenLed::default().can_show(Color::new(255, 255, 255)));
+    }
+
+    #[test]
+    fn keys_that_cannot_mix_their_color_do_not_flash() {
+        let purple = Color::new(140, 0, 255);
+        let mut renderer = EffectRenderer::default();
+        *renderer
+            .live
+            .broken
+            .entry(W)
+            .or_default()
+            .channel(Channel::Red) = true;
+        for effect in [Effect::Starlight, Effect::Rain] {
+            let mut config = config(effect, PressEffect::None);
+            config.base = purple;
+            let mut others_lit = false;
+            for _ in 0..200 {
+                renderer.advance(&config, 0.1);
+                assert_eq!(renderer.color(&config, W), Color::default());
+                others_lit |= renderer.color(&config, P).b > 100;
+            }
+            assert!(others_lit);
+            // A color without red still works.
+            config.base = Color::new(0, 0, 255);
+            assert_ne!(renderer.color(&config, W), Color::default());
+        }
+
+        // Key presses in red leave the background alone; the key next to it is fine.
+        let mut config = config(Effect::Static, PressEffect::Fade);
+        press(&mut renderer, W, 1.0);
+        press(&mut renderer, P, 1.0);
+        assert_eq!(renderer.color(&config, W), config.base);
+        assert_eq!(renderer.color(&config, P), config.press.color);
+        // Effects that always light everything are not changed.
+        config.press.kind = PressEffect::None;
+        config.base = purple;
+        assert_eq!(renderer.color(&config, W), purple);
     }
 
     #[test]

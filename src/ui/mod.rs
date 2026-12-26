@@ -178,9 +178,10 @@ mod tests {
 
     use super::root::Tab;
     use super::*;
-    use crate::effects::{Effect, Indicator, IndicatorKey, PressEffect};
+    use crate::effects::{Channel, Effect, Indicator, IndicatorKey, PressEffect};
     use crate::gamepad::PadTarget;
     use crate::hid::HidCommand;
+    use crate::oled::engine::OledSource;
     use crate::profile::{AppRule, Profile, ThemeMode};
     use crate::protocol::keys::Layout;
     use crate::protocol::lighting::Color;
@@ -279,6 +280,52 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(root.read_with(cx, |root, _| root.tab == Tab::Settings));
+    }
+
+    #[gpui::test]
+    fn display_page_renders_for_every_source(cx: &mut TestAppContext) {
+        let (setup, cx) = open("sources", cx);
+        for source in [
+            OledSource::System,
+            OledSource::Clock,
+            OledSource::Text,
+            OledSource::Gif,
+        ] {
+            setup.root.update(cx, |root, cx| {
+                root.tab = Tab::Oled;
+                root.oled.source = source;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn led_test_marks_keys_and_ends_with_the_page(cx: &mut TestAppContext) {
+        let (setup, cx) = open("leds", cx);
+        let root = &setup.root;
+        for (channel, _) in Channel::ALL {
+            root.update(cx, |root, cx| {
+                root.tab = Tab::Lighting;
+                root.set_led_test(Some(channel), cx);
+                root.toggle_broken_led(0x1A, channel, cx);
+                root.toggle_broken_led(0x04, channel, cx);
+                root.toggle_broken_led(0x04, channel, cx);
+            });
+            cx.run_until_parked();
+        }
+        root.update(cx, |root, cx| {
+            let marked: Vec<u8> = root.lighting.broken.keys().copied().collect();
+            assert_eq!(marked, [0x1A]);
+            // Nothing is stored for the simulated keyboard.
+            assert!(root.profiles.settings.keyboards.is_empty());
+            root.pump(true, cx);
+            assert!(root.lighting.test.is_some());
+            assert_eq!(root.lighting.preview.live.broken, root.lighting.broken);
+            root.tab = Tab::Settings;
+            root.pump(true, cx);
+            assert!(root.lighting.test.is_none());
+        });
     }
 
     #[gpui::test]
