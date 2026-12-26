@@ -1,26 +1,31 @@
+<img src="assets/logo-256.png" width="96" alt="">
+
 # OpenApex
 
 A native, lightweight replacement for SteelSeries GG on Windows, written in Rust with
-[GPUI](https://crates.io/crates/gpui). One process, no web view, no local server, no admin rights, no
-driver.
+[GPUI](https://crates.io/crates/gpui). One process, no web view, no local server, no admin rights.
+Only the optional virtual controller needs a driver.
 
 > Prototype. Not affiliated with or endorsed by SteelSeries.
 
-- **Devices:** lists every SteelSeries HID collection (VID `0x1038`) with PID, path, usage and report sizes.
+- **Lighting:** nine animated backgrounds (rainbow, aurora, fire, rain and more), effects on key presses,
+  and a color for every key. The keyboard's own lighting can be restored at any time.
+- **Controller:** analog keys drive the sticks, triggers and buttons of a virtual Xbox 360 controller.
 - **OLED:** clock, CPU/RAM, text and GIFs on the 128x40 display, with a live preview. Keeps running in
   the tray after the window is closed.
-- **Analog Monitor:** live travel of every analog key in % and mm.
+- **Analog Monitor:** live travel of every analog key in % and mm, with guided calibration.
 - **Actuation:** 0.1–4.0 mm globally or per key, and Rapid Trigger where the command is known.
-- **Lighting:** color of every key, live. The keyboard's own lighting can be restored at any time.
-- **Profiles:** save all settings to a file, load them again, and pick one for every start.
-- **HID Console:** send raw reports and watch the traffic.
+- **Profiles:** save all settings to a file, pick one for every start, or tie one to a program.
+- **Your keyboard on screen:** ANSI, ISO or JIS is detected; labels follow the Windows layout.
+- **Settings:** dark and light mode, accent color, autostart, lights off when idle.
+- **Developer pages** (switch in the settings): HID interfaces and a console for raw reports.
 - **Simulated keyboard:** everything above works without hardware.
 
 ## Supported keyboards
 
 | PID | Model | OLED | Analog | Actuation | Rapid Trigger | Lighting |
 |---|---|---|---|---|---|---|
-| `0x1610` | Apex Pro (Gen 1) | yes | yes | experimental | – | yes |
+| `0x1610` | Apex Pro (Gen 1) | yes | yes | yes | – | yes |
 | `0x1614` | Apex Pro TKL (Gen 1) | yes | yes | yes | – | yes |
 | `0x1628` | Apex Pro TKL (2023) | yes | yes | yes | experimental | yes |
 | `0x1640` | Apex Pro (Gen 3) | yes | experimental | experimental | experimental | yes |
@@ -30,11 +35,20 @@ driver.
 
 *yes* means that the projects listed under [Credits](#credits) document the command for that exact
 model. *Experimental* means that it is derived from a sibling model. OpenApex itself has only been run
-on a `0x1610` with firmware 4.16.6 (detection, firmware query, analog read-out, sending OLED frames and colors).
-**Actuation writes have not been tested on any real keyboard yet.**
+on a `0x1610` with firmware 4.16.6: detection, analog read-out, OLED, lighting and actuation. The virtual controller has
+so far only been tested with the simulated keyboard.
 
 Devices without a profile are listed and can be used in the console. OpenApex never sends anything to
 them on its own.
+
+## Install
+
+Run `OpenApex-<version>-setup.exe`. It installs to `%LOCALAPPDATA%\Programs\OpenApex` for the current user
+and opens `.openapex` files with OpenApex. Uninstalling keeps your settings in `%APPDATA%\OpenApex`. The
+setup is not signed, so Windows SmartScreen may warn about it.
+
+To build it, compile the program as described below, then run [Inno Setup](https://jrsoftware.org/isinfo.php):
+`iscc installer\openapex.iss`. The result is in `target\installer`.
 
 ## Build
 
@@ -57,7 +71,8 @@ cargo test
 | `--mock` | Start with the simulated keyboard |
 | `--minimized` | Start in the tray, for example from autostart |
 | `--gif <file>` | Play a GIF right away |
-| `--profile <file>` | Start with this profile |
+| `<file>` or `--profile <file>` | Open this profile, in the running instance if there is one |
+| `--quit` | Ask the running instance to quit and wait for it |
 | `--data-dir <dir>` | Keep settings here instead of in `%APPDATA%\OpenApex` |
 
 Set `RUST_LOG=openapex=debug` for more log output (debug builds only; release builds have no console).
@@ -65,11 +80,28 @@ Set `RUST_LOG=openapex=debug` for more log output (debug builds only; release bu
 Quit SteelSeries GG before using OpenApex. Otherwise both programs write to the display and read each
 other's replies.
 
+## Calibration
+
+Sensors differ from key to key, and many never reach the range OpenApex assumes at first. *Analog >
+Calibrate keys* measures each key: press every key firmly once, then finish. Full travel is reached
+slightly before the measured end, so that 100 % is always possible. The result is stored on the computer
+per keyboard model, not on the keyboard, and also applies to the virtual controller.
+
+## Virtual controller
+
+Install the [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver, open *Controller*, pick a
+preset or bind keys, and switch it on. Notes:
+
+- Keys keep typing. Unbind them in the game, or use a game that accepts both inputs at once.
+- Opposite directions cancel each other out.
+- If the keyboard stops answering, everything is released after 0.3 seconds.
+- Some anti-cheat systems do not allow virtual controllers. Check the rules of your game.
+
 ## Profiles
 
 OpenApex saves its settings on exit, and about two seconds after a change so that they survive a
 shutdown of Windows. The next start restores them, unless a startup profile is selected in the
-*Profiles* tab: then that file is loaded every time, and changes only last if you save them to it.
+*Profiles* page: then that file is loaded every time, and changes only last if you save them to it.
 
 Profiles are JSON files with the extension `.openapex`:
 
@@ -80,7 +112,15 @@ Profiles are JSON files with the extension `.openapex`:
   "lighting": {
     "enabled": true,
     "base": "#0000FF",
-    "keys": { "0x1A": "#FF0000" }
+    "keys": { "0x1A": "#FF0000" },
+    "effect": { "kind": "breathing", "speed": 0.5, "reverse": false },
+    "press": { "kind": "ripple", "color": "#FFFFFF", "rainbow": false, "speed": 0.5 },
+    "brightness": 1.0
+  },
+  "controller": {
+    "enabled": false,
+    "keys": { "0x1A": "left_up", "0x2C": "a" },
+    "start": 0.08, "end": 0.9, "curve": 1.0, "button_point": 0.4
   },
   "actuation": {
     "apply": true,
@@ -105,7 +145,7 @@ Profiles are JSON files with the extension `.openapex`:
 - `keys` overrides single keys by HID usage code (`0x1A` is W on a US layout).
 - `lighting.enabled: false` keeps the keyboard's own lighting.
 - `actuation.apply` sends the values to the keyboard. OpenApex only writes `true` if you applied exactly
-  these values. Models with experimental support also need the switch in the *Actuation* tab. That
+  these values. Models with experimental support also need the switch on the *Actuation* page. That
   consent is stored on your computer, never in a profile.
 - `source` is `system`, `clock`, `text` or `gif`; `scale` is `fit`, `crop` or `stretch`; `mono` is
   `threshold` or `floyd_steinberg`. `fps_cap: null` turns the cap off.
@@ -128,13 +168,16 @@ A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` ins
 | `src/protocol/` | Pure encoders and decoders per firmware family, no I/O |
 | `src/analog/` | Calibration to 0.0–1.0 and distribution to sinks |
 | `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets |
+| `src/effects.rs` | Lighting effects, shared by the keyboard and the preview |
+| `src/gamepad.rs` | Mapping of keys to the virtual controller |
+| `src/system.rs` | Windows integration: single instance, autostart, idle time, layouts |
 | `src/profile.rs` | Profile format, session and application settings |
-| `src/ui/` | One file per tab |
+| `src/ui/` | One file per page; `mod.rs` contains tests that run without a window |
 
 ### Using the analog data
 
-Implement `AnalogSink` and register it with `HidCommand::AddSink`. This is the place for a later
-controller mapping; the prototype deliberately contains no virtual gamepad.
+Implement `AnalogSink` and register it with `HidCommand::AddSink`. `src/gamepad.rs` is
+the built-in example.
 
 ```rust
 struct Throttle;
@@ -165,7 +208,8 @@ have not tried on that exact model as `Experimental`; the UI then asks before wr
 
 ## Finding out about unknown keyboards
 
-1. Run `cargo run --example probe`, or open the *Devices* tab. Note the PID and the collection with usage
+1. Run `cargo run --example probe`, or open the *Devices* page (enable the
+   developer pages in the settings). Note the PID and the collection with usage
    page `0xFFC0`, usage `0x0001`: it carries the commands. The report sizes include the report ID byte.
 2. Install [Wireshark](https://www.wireshark.org) with the optional **USBPcap** component and reboot.
 3. Start Wireshark as administrator and capture the `USBPcap` interface that lists the keyboard. **Do
@@ -192,11 +236,12 @@ after.
 
 ## Known limits
 
-- Travel in mm is an estimate based on the vendor's threshold table. Each key learns its full range once
-  it has been pressed all the way.
+- Travel in mm is an estimate based on the vendor's threshold table. Without calibration,
+  some keys may not reach 100 %.
 - Gen 1 boards deliver about 50 samples per second, because one sweep takes five USB round trips.
 - Only the 60 % block has analog switches; F-keys, arrows and the numpad are not reported.
-- Colors are static and are not stored on the keyboard; there are no effects.
+- Colors and effects run on the computer (up to 30 updates per second) and are not stored on the keyboard.
+- A keyboard does not report the language printed on its keys; the labels come from Windows.
 - No Rapid Trigger command is publicly known for Gen 1.
 - The keyboard's current settings cannot be read back.
 - A few actuation steps have no trustworthy threshold value. The nearest known step is used and shown.
