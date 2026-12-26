@@ -1,5 +1,5 @@
 ﻿; Installs OpenApex for the current user. No administrator rights are needed.
-; Build the program first, then: iscc installer\openapex.iss
+; Build the program first, then run package.ps1 in this folder.
 
 #define Exe "..\target\release\openapex.exe"
 #define Version GetStringFileInfo(Exe, "ProductVersion")
