@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, PathBuilder, Pixels, Point, Rgba, SharedString, Window, canvas, div,
-    point, prelude::*, px, relative,
+    point, prelude::*, px, relative, size,
 };
 
 use super::theme;
@@ -83,6 +83,8 @@ fn localized_character(hid: u8, _: u32) -> Option<char> {
 pub struct KeyTile {
     /// Share of the cap that is filled from the bottom, `0.0..=1.0`.
     pub fill: f32,
+    /// Height of a thin line across the cap, on the same scale as `fill`.
+    pub mark: Option<f32>,
     /// Small texts below the label.
     pub lines: Vec<SharedString>,
     /// Cap and text color; the theme's if `None`.
@@ -128,6 +130,7 @@ fn render_key(
         (false, _) => (theme::border(), 1.0),
     };
     let fill = tile.fill.clamp(0.0, 1.0);
+    let mark = tile.mark.map(|mark| mark.clamp(0.0, 1.0));
     let shape: AnyElement = if key.notched {
         let notch = px(ENTER_NOTCH * unit);
         // Bottom of the upper half, in line with the neighbouring keys.
@@ -145,6 +148,12 @@ fn render_key(
                 if fill > 0.0 {
                     let part = enter_outline(area, notch, step - half, fill);
                     paint(window, PathBuilder::fill(), &part, theme::key_fill());
+                }
+                if let Some(mark) = mark {
+                    // The upper corners of a part that ends at the mark.
+                    let part = enter_outline(area, notch, step - half, mark);
+                    let line = size(part[1].x - part[0].x, px(1.0));
+                    window.paint_quad(gpui::fill(Bounds::new(part[0], line), theme::key_mark()));
                 }
                 paint(
                     window,
@@ -175,6 +184,17 @@ fn render_key(
                     .h(relative(fill))
                     .bg(theme::key_fill()),
             )
+            .when_some(mark, |this, mark| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(relative(1.0 - mark))
+                        .left_0()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(theme::key_mark()),
+                )
+            })
             .into_any_element()
     };
 
@@ -273,7 +293,6 @@ fn paint(window: &mut Window, mut builder: PathBuilder, corners: &[Point<Pixels>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::size;
 
     #[test]
     fn enter_fill_grows_from_the_bottom() {

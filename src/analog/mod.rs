@@ -7,6 +7,7 @@
 //! nothing in the HID or protocol layers has to change.
 
 pub mod calibration;
+pub mod typing;
 
 use std::sync::Arc;
 use std::time::Instant;

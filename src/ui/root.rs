@@ -10,6 +10,7 @@ use gpui::{
     div, prelude::*, px,
 };
 
+use super::actuation_tab::TypingState;
 use super::components::tooltip;
 use super::controller_tab::ControllerState;
 use super::keyboard::KeyLabels;
@@ -166,6 +167,7 @@ pub struct RootView {
     pub(super) selected_keys: BTreeSet<u8>,
     /// Settings that were sent, or that a profile wants to be sent. Repeated on every connect.
     pub(super) applied_actuation: Option<ActuationConfig>,
+    pub(super) typing: TypingState,
 
     pub(super) lighting: LightingState,
     pub(super) controller: ControllerState,
@@ -265,6 +267,7 @@ impl RootView {
             actuation: ActuationConfig::default(),
             selected_keys: BTreeSet::new(),
             applied_actuation: None,
+            typing: TypingState::default(),
             lighting: LightingState {
                 hsv: lighting.base.to_hsv(),
                 config: lighting,
@@ -373,6 +376,8 @@ impl RootView {
         let polling = polling
             || self.controller.config.enabled
             || self.calibrated_keys.is_some()
+            // Goes on while the user types in another program.
+            || self.typing.running
             // One frame is enough to recognize the layout.
             || window_open && self.analog.is_none();
         if polling != self.polling {
@@ -407,7 +412,14 @@ impl RootView {
             self.handle_oled_event(event);
         }
         // A connection in between would mix up two keyboards.
-        if let Some(frame) = self.analog_frames.try_iter().last()
+        let mut last_frame = None;
+        for frame in self.analog_frames.try_iter() {
+            if self.typing.running {
+                self.typing.recorder.record(&frame);
+            }
+            last_frame = Some(frame);
+        }
+        if let Some(frame) = last_frame
             && self.connection.is_some()
         {
             changed |= !matches!(self.tab, Tab::Oled | Tab::Profiles | Tab::Settings);
@@ -653,6 +665,7 @@ impl RootView {
                 self.connection = None;
                 self.analog = None;
                 self.calibrated_keys = None;
+                self.typing.stop();
                 self.set_led_test(None, cx);
                 self.lighting.preview.release_keys();
             }

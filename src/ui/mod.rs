@@ -284,6 +284,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn typing_suggestion_is_taken_over(cx: &mut TestAppContext) {
+        let (setup, cx) = open("typing", cx);
+        let root = &setup.root;
+        root.update(cx, |root, cx| {
+            root.tab = Tab::Actuation;
+            root.typing.start();
+            root.typing.stop();
+            root.actuation.per_key.insert(0x04, Default::default());
+            for _ in 0..60 {
+                for mm in [0.0, 3.05, 0.0] {
+                    root.typing.recorder.observe(0x1A, mm);
+                }
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        root.update(cx, |root, cx| {
+            root.use_suggestion(false, cx);
+            assert_eq!(root.actuation.global.actuation_mm, 1.8);
+            assert_eq!(root.actuation.key(0x04).actuation_mm, 1.8);
+            assert!(!root.actuation.per_key.contains_key(&0x1A));
+            root.use_suggestion(true, cx);
+            assert!(root.actuation.per_key.contains_key(&0x1A));
+            // Only the button sends it.
+            assert!(root.applied_actuation.is_none());
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     fn display_page_renders_for_every_source(cx: &mut TestAppContext) {
         let (setup, cx) = open("sources", cx);
         for source in [

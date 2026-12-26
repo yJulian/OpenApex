@@ -2,14 +2,38 @@
 
 use gpui::{Context, div, prelude::*};
 
-use super::components::{ButtonStyle, button, hint, labelled_slider, panel, slider, toggle};
+use super::components::{
+    ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle,
+};
 use super::keyboard::{ANALOG_UNIT, KeyTile, keyboard};
 use super::root::RootView;
 use super::theme;
+use crate::analog::typing::{MIN_KEY_PRESSES, MIN_PRESSES, Purpose, TypingRecorder};
 use crate::hid::HidCommand;
 use crate::protocol::actuation::{ActuationConfig, KeyActuation, MAX_MM, MIN_MM};
 use crate::protocol::keys::analog_keys;
 use crate::protocol::{Support, profile_for};
+
+/// Measurement of how deep the user presses the keys.
+#[derive(Default)]
+pub struct TypingState {
+    pub running: bool,
+    pub recorder: TypingRecorder,
+    pub purpose: Purpose,
+}
+
+impl TypingState {
+    pub fn start(&mut self) {
+        self.recorder = TypingRecorder::default();
+        self.running = true;
+    }
+
+    /// Ends the measurement and keeps the result.
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.recorder.interrupt();
+    }
+}
 
 /// Rounds a slider position to 0.1 mm.
 fn to_mm(value: f32) -> f32 {
@@ -102,6 +126,135 @@ impl RootView {
         }
     }
 
+    /// Takes over the measured suggestion, with values for single keys if `per_key` is set.
+    /// Nothing is sent to the keyboard yet.
+    pub(super) fn use_suggestion(&mut self, per_key: bool, cx: &mut Context<Self>) {
+        let TypingState {
+            recorder, purpose, ..
+        } = &self.typing;
+        let Some(mm) = recorder.suggestion(*purpose) else {
+            return;
+        };
+        self.actuation.global.actuation_mm = mm;
+        // Existing overrides may also hold Rapid Trigger settings, which have to stay.
+        for key in self.actuation.per_key.values_mut() {
+            key.actuation_mm = mm;
+        }
+        if per_key {
+            for (hid, mm) in recorder.key_suggestions(*purpose) {
+                let mut key = self.actuation.key(hid);
+                key.actuation_mm = mm;
+                self.actuation.per_key.insert(hid, key);
+            }
+        }
+        self.show_info("Suggestion taken over. Press \"Apply to keyboard\" to use it.");
+        cx.notify();
+    }
+
+    fn render_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let TypingState {
+            running,
+            recorder,
+            purpose,
+        } = &self.typing;
+        let running = *running;
+        let presses = recorder.presses();
+        let suggestion = recorder.suggestion(*purpose);
+        let ready = self.analog.is_some() && self.calibrated_keys.is_none();
+        let status = match recorder.typical_mm() {
+            Some(mm) => format!("{presses} presses, usually {mm:.1} mm deep"),
+            None if running => "Waiting for key presses...".to_owned(),
+            None => "Nothing measured yet.".to_owned(),
+        };
+
+        panel("Find the right depth")
+            .child(hint(
+                "Measures how deep you press the keys and suggests a matching actuation point. Start, then type as usual for a minute or two, in any program. Only depths per key are counted, never the text, and nothing is stored.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(if running {
+                        button(
+                            "typing-stop",
+                            "Stop",
+                            ButtonStyle::Primary,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.typing.stop();
+                                cx.notify();
+                            }),
+                        )
+                    } else {
+                        button(
+                            "typing-start",
+                            "Start measuring",
+                            ButtonStyle::Normal,
+                            ready,
+                            cx.listener(|this, _, _, cx| {
+                                this.typing.start();
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .child(div().text_color(theme::muted()).child(status)),
+            )
+            .child(field(
+                "Suggest for",
+                segmented(
+                    "typing-purpose",
+                    &[(Purpose::Typing, "Typing"), (Purpose::Gaming, "Gaming")],
+                    *purpose,
+                    cx.listener(|this, purpose: &Purpose, _, cx| {
+                        this.typing.purpose = *purpose;
+                        cx.notify();
+                    }),
+                ),
+            ))
+            .when(!self.is_mocked() && !self.is_calibrated(), |this| {
+                this.child(hint(
+                    "This keyboard is not calibrated. Calibrate the keys on the Analog page first for better results.",
+                ))
+            })
+            .when(presses > 0 && suggestion.is_none(), |this| {
+                this.child(hint(format!(
+                    "A suggestion needs at least {MIN_PRESSES} presses."
+                )))
+            })
+            .when_some(suggestion, |this, mm| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_color(theme::accent())
+                                .child(format!("Suggested: {mm:.1} mm")),
+                        )
+                        .child(button(
+                            "suggestion-all",
+                            "Use for all keys",
+                            ButtonStyle::Normal,
+                            true,
+                            cx.listener(|this, _, _, cx| this.use_suggestion(false, cx)),
+                        ))
+                        .child(button(
+                            "suggestion-keys",
+                            "Use per key",
+                            ButtonStyle::Normal,
+                            !recorder.key_suggestions(*purpose).is_empty(),
+                            cx.listener(|this, _, _, cx| this.use_suggestion(true, cx)),
+                        )),
+                )
+                .child(hint(format!(
+                    "Keys with at least {MIN_KEY_PRESSES} presses get their own value, shown with an arrow above; the others use the common one."
+                )))
+            })
+    }
+
     pub(super) fn render_actuation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile = self
             .connection
@@ -124,6 +277,7 @@ impl RootView {
         let needs_consent = self.needs_consent(self.actuation.uses_rapid_trigger());
         let allowed = self.allows_experimental();
         let can_apply = actuation.is_available() && (!needs_consent || allowed);
+        let suggestions = self.typing.recorder.key_suggestions(self.typing.purpose);
         let target = match self.selected_keys.len() {
             0 => "Editing all keys. Click keys to override them individually.".to_owned(),
             1 => "Editing 1 key".to_owned(),
@@ -171,7 +325,9 @@ impl RootView {
                         |hid| {
                             let key = self.actuation.key(hid);
                             let mut lines = vec![format!("{:.1} mm", key.actuation_mm).into()];
-                            if key.rapid_trigger {
+                            if let Some(mm) = suggestions.get(&hid) {
+                                lines.push(format!("\u{2192} {mm:.1}").into());
+                            } else if key.rapid_trigger {
                                 lines.push(format!("RT {:.1}", key.sensitivity_mm).into());
                             }
                             KeyTile {
@@ -180,6 +336,7 @@ impl RootView {
                                     .as_ref()
                                     .and_then(|frame| frame.key(hid))
                                     .map_or(0.0, |key| key.depth),
+                                mark: Some(key.actuation_mm / MAX_MM),
                                 lines,
                                 selected: self.selected_keys.contains(&hid),
                                 ..Default::default()
@@ -291,6 +448,7 @@ impl RootView {
                         "OpenApex cannot read the current settings back; the values shown are what it would send. Once applied, they are sent again after a reconnect or restart.",
                     )),
             )
+            .child(self.render_typing(cx))
     }
 }
 

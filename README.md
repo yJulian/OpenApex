@@ -16,7 +16,8 @@ Only the optional virtual controller needs a driver.
 - **OLED:** clock, CPU/RAM, text and GIFs on the 128x40 display, with a live preview. Keeps running in
   the tray after the window is closed.
 - **Analog Monitor:** live travel of every analog key in % and mm, with guided calibration.
-- **Actuation:** 0.1–4.0 mm globally or per key, and Rapid Trigger where the command is known.
+- **Actuation:** 0.1–4.0 mm globally or per key, and Rapid Trigger where the command is known. Can measure
+  how deep you press the keys and suggest a matching depth for typing or gaming.
 - **Profiles:** save all settings to a file, pick one for every start, tie one to a program, or
   switch in the tray menu and with Ctrl+Alt+Page Up/Down.
 - **Remote control:** scripts and other programs can set key colors and the display.
@@ -226,7 +227,7 @@ A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` ins
 |---|---|
 | `src/hid/` | Device scan, transports (real, simulated), worker thread |
 | `src/protocol/` | Pure encoders and decoders per firmware family, no I/O |
-| `src/analog/` | Calibration to 0.0–1.0 and distribution to sinks |
+| `src/analog/` | Calibration to 0.0–1.0, distribution to sinks, actuation suggestions |
 | `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets |
 | `src/effects.rs` | Lighting effects, shared by the keyboard and the preview |
 | `src/key_events.rs` | Key presses from Windows for the press effects |
@@ -264,7 +265,7 @@ impl AnalogSink for Throttle {
 
 Frames only arrive while polling is enabled with `HidCommand::SetAnalogPolling(true)`. The application
 reads the sensors only when something needs them: the virtual controller, the *Key depth* effect, a running
-calibration, or a visible page that shows key travel. All other press effects use the key events that Windows
+calibration or depth measurement, or a visible page that shows key travel. All other press effects use the key events that Windows
 delivers anyway (Raw Input, `src/key_events.rs`) and therefore work for every key.
 
 ### Adding a keyboard

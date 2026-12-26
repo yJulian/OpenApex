@@ -92,6 +92,10 @@ pub fn key_fill() -> Rgba {
         a: 1.0,
     }
 }
+/// Line on a key that marks its actuation point.
+pub fn key_mark() -> Rgba {
+    Rgba { a: 0.6, ..muted() }
+}
 pub fn warning() -> Rgba {
     pick(0xF2B84B, 0x8F5E00)
 }

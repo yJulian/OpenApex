@@ -23,7 +23,7 @@ impl RootView {
         (!interface.is_mock).then_some(interface.pid)
     }
 
-    fn is_calibrated(&self) -> bool {
+    pub(super) fn is_calibrated(&self) -> bool {
         self.real_pid()
             .and_then(|pid| self.profiles.settings.keyboards.get(&pid))
             .is_some_and(|keyboard| !keyboard.calibration.is_empty())
