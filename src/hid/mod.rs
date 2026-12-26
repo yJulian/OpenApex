@@ -9,7 +9,7 @@ pub mod real;
 pub mod scan;
 pub mod worker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::time::Duration;
 
@@ -18,13 +18,15 @@ use chrono::{DateTime, Local};
 
 use crate::analog::AnalogSink;
 use crate::analog::calibration::Spans;
-use crate::effects::LightingConfig;
+use crate::audio::Levels;
+use crate::effects::{Indicator, LightingConfig};
 use crate::key_events::KeyEvent;
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
 use crate::protocol::{
     COMMAND_USAGE, COMMAND_USAGE_PAGE, Capabilities, HidReport, ReportKind, model_name, profile_for,
 };
+use crate::remote::KeyColors;
 
 /// Report lengths in bytes, including the report ID. `0` means the collection has no such report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,6 +159,12 @@ pub enum HidCommand {
     },
     /// Shows these colors, also after a reconnect. If several are pending only the newest is sent.
     SetLighting(Box<LightingConfig>),
+    /// Indicators that are currently on.
+    SetIndicators(BTreeSet<Indicator>),
+    /// Loudness for the music effect.
+    SetLevels(Levels),
+    /// Colors set by other programs, shown even without own lighting.
+    SetRemoteColors(KeyColors),
     /// Returns to the lighting stored on the keyboard.
     ReleaseLighting,
     /// Turns the display and our lighting dark, or back on.

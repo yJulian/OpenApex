@@ -8,7 +8,7 @@
 //! The keyboard keeps typing while a mapping is active: suppressing keys would need a global
 //! input hook, which anti-cheat software may object to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -125,6 +125,11 @@ pub struct ControllerConfig {
     pub enabled: bool,
     #[serde(rename = "keys", with = "crate::profile::hid_keys")]
     pub bindings: BTreeMap<u8, PadTarget>,
+    /// What a key controls in addition when it is pressed all the way.
+    #[serde(rename = "deep_keys", with = "crate::profile::hid_keys")]
+    pub deep_bindings: BTreeMap<u8, PadTarget>,
+    /// Depth that counts as all the way.
+    pub deep_point: f32,
     /// Depth at which sticks and triggers start to move.
     pub start: f32,
     /// Depth at which they reach the end.
@@ -140,6 +145,8 @@ impl Default for ControllerConfig {
         Self {
             enabled: false,
             bindings: Self::wasd(),
+            deep_bindings: BTreeMap::new(),
+            deep_point: 0.85,
             start: 0.08,
             end: 0.9,
             curve: 1.0,
@@ -182,6 +189,7 @@ impl ControllerConfig {
         self.end = self.end.clamp(self.start + 0.05, 1.0);
         self.curve = self.curve.clamp(Self::CURVE_RANGE.0, Self::CURVE_RANGE.1);
         self.button_point = self.button_point.clamp(0.1, 1.0);
+        self.deep_point = self.deep_point.clamp(0.3, 1.0);
     }
 
     fn response(&self, depth: f32) -> f32 {
@@ -214,6 +222,8 @@ fn stick(x: f32, y: f32) -> (i16, i16) {
 #[derive(Default)]
 pub struct Mapper {
     pressed: u16,
+    /// Keys that are pressed all the way.
+    deep: BTreeSet<u8>,
 }
 
 impl Mapper {
@@ -238,6 +248,23 @@ impl Mapper {
             }
         }
         self.pressed = buttons;
+        // Afterwards, so that these do not affect the hysteresis of the normal bindings.
+        for (&hid, &target) in &config.deep_bindings {
+            let point = if self.deep.contains(&hid) {
+                config.deep_point - HYSTERESIS
+            } else {
+                config.deep_point
+            };
+            if depth(hid) < point {
+                self.deep.remove(&hid);
+                continue;
+            }
+            self.deep.insert(hid);
+            match target.button() {
+                Some(button) => buttons |= button,
+                None => axes[target as usize] = 1.0,
+            }
+        }
         let axis = |target: PadTarget| axes[target as usize];
         PadState {
             buttons,
@@ -666,5 +693,23 @@ mod tests {
 
         pad.configure(&ControllerConfig::default());
         assert_eq!(states.recv_timeout(timeout).unwrap(), None);
+    }
+
+    #[test]
+    fn full_press_adds_a_second_target() {
+        let mut config = enabled();
+        config.deep_bindings = [(W, PadTarget::LeftStick)].into();
+        let mut mapper = Mapper::default();
+        let l3 = PadTarget::LeftStick;
+        let mut press = |depth: f32| {
+            let state = mapper.map(&config, |hid| if hid == W { depth } else { 0.0 });
+            (state.left.1 > 0, l3.is_pressed(state.buttons))
+        };
+        assert_eq!(press(0.5), (true, false));
+        assert_eq!(press(0.9), (true, true));
+        // Does not flicker at the threshold.
+        assert_eq!(press(0.8), (true, true));
+        assert_eq!(press(0.7), (true, false));
+        assert_eq!(press(0.8), (true, false));
     }
 }

@@ -232,6 +232,14 @@ pub struct AppSettings {
     pub idle_minutes: Option<u32>,
     pub keyboards: BTreeMap<u16, KeyboardSettings>,
     pub app_rules: Vec<AppRule>,
+    /// Profiles in the tray menu and for the key combinations.
+    pub quick_profiles: Vec<PathBuf>,
+    /// Switch between them with Ctrl+Alt+Page Up/Down.
+    pub hotkeys: bool,
+    /// Other programs may set colors and the display, see [`crate::remote`].
+    pub remote_control: bool,
+    /// Ask GitHub for a newer version once per start.
+    pub check_updates: bool,
     /// Profile to load at startup instead of the last session.
     pub startup_profile: Option<PathBuf>,
     /// PIDs for which the user allowed experimental writes. Deliberately not part of profiles:
@@ -252,6 +260,10 @@ impl Default for AppSettings {
             idle_minutes: None,
             keyboards: BTreeMap::new(),
             app_rules: Vec::new(),
+            quick_profiles: Vec::new(),
+            hotkeys: false,
+            remote_control: false,
+            check_updates: false,
             startup_profile: None,
             experimental_models: BTreeSet::new(),
         }
@@ -273,8 +285,16 @@ impl Store {
         &self.dir
     }
 
-    /// `%APPDATA%\OpenApex`
+    /// The folder `data` next to the program if it exists (portable version), otherwise
+    /// `%APPDATA%\OpenApex`.
     pub fn default_dir() -> PathBuf {
+        let portable = std::env::current_exe()
+            .ok()
+            .map(|exe| exe.with_file_name("data"))
+            .filter(|dir| dir.is_dir());
+        if let Some(dir) = portable {
+            return dir;
+        }
         std::env::var_os("APPDATA")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join("OpenApex")
@@ -361,6 +381,25 @@ pub fn with_extension(path: PathBuf) -> PathBuf {
     name.into()
 }
 
+/// (De)serializes one HID usage code as `"0x1A"`.
+pub(crate) mod hid_key {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn parse(text: &str) -> Option<u8> {
+        let digits = text.strip_prefix("0x")?;
+        u8::from_str_radix(digits, 16).ok()
+    }
+
+    pub fn serialize<S: Serializer>(hid: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("0x{hid:02X}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        parse(&text).ok_or_else(|| D::Error::custom(format!("invalid key code {text:?}")))
+    }
+}
+
 /// (De)serializes maps keyed by HID usage code with keys like `"0x1A"`.
 pub(crate) mod hid_keys {
     use std::collections::BTreeMap;
@@ -383,8 +422,7 @@ pub(crate) mod hid_keys {
         BTreeMap::<String, T>::deserialize(deserializer)?
             .into_iter()
             .map(|(key, value)| {
-                key.strip_prefix("0x")
-                    .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                super::hid_key::parse(&key)
                     .map(|hid| (hid, value))
                     .ok_or_else(|| D::Error::custom(format!("invalid key code {key:?}")))
             })

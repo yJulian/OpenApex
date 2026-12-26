@@ -40,6 +40,11 @@ impl FrameBuffer {
         }
     }
 
+    /// Uses an already packed image.
+    pub fn from_bytes(data: [u8; FRAME_BYTES]) -> Self {
+        Self { data }
+    }
+
     /// Reads a pixel. Out-of-range coordinates are dark.
     pub fn get(&self, x: usize, y: usize) -> bool {
         x < WIDTH && y < HEIGHT && self.data[y * STRIDE + x / 8] & (0x80 >> (x % 8)) != 0

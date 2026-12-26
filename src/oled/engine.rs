@@ -26,6 +26,8 @@ const WIDGET_INTERVAL: Duration = Duration::from_secs(1);
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// Absolute ceiling, even with the frame-rate cap turned off.
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How long a message stays.
+const NOTICE_TIME: Duration = Duration::from_secs(2);
 
 /// What the display shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +61,10 @@ pub enum OledCommand {
     SetFpsCap(Option<u32>),
     /// Whether frames are sent to the keyboard. The preview is always updated.
     SetStreaming(bool),
+    /// Shows a short message on top of everything else.
+    Notify(String),
+    /// Picture of another program, or `None` to return to the own content.
+    SetRemote(Option<Box<FrameBuffer>>),
     #[doc(hidden)]
     GifDecoded(u64, Result<GifClip>),
     Shutdown,
@@ -119,6 +125,11 @@ impl OledEngine {
         let _ = self.commands.send(command);
     }
 
+    /// A sender for other producers.
+    pub fn sender(&self) -> Sender<OledCommand> {
+        self.commands.clone()
+    }
+
     pub fn events(&self) -> &Receiver<OledEvent> {
         &self.events
     }
@@ -149,6 +160,8 @@ struct Engine {
     speed: f32,
     frame_interval: Duration,
     streaming: bool,
+    notice: Option<(FrameBuffer, Instant)>,
+    remote: Option<Box<FrameBuffer>>,
     sampler: StatsSampler,
     stats: SystemStats,
     shown: Option<FrameBuffer>,
@@ -178,6 +191,8 @@ impl Engine {
             speed: 1.0,
             frame_interval: Duration::from_secs(1) / 30,
             streaming: true,
+            notice: None,
+            remote: None,
             sampler: StatsSampler::default(),
             stats: SystemStats::default(),
             shown: None,
@@ -296,12 +311,30 @@ impl Engine {
                 self.streaming = streaming;
                 self.last_sent = None;
             }
+            OledCommand::Notify(text) => {
+                self.notice = Some((widgets::render_text(&text), Instant::now() + NOTICE_TIME));
+            }
+            OledCommand::SetRemote(frame) => self.remote = frame,
             OledCommand::Shutdown => {}
         }
     }
 
     /// Renders whatever is due and returns how long to sleep.
     fn tick(&mut self, now: Instant, delta: Duration) -> Duration {
+        if let Some((frame, end)) = &self.notice {
+            if now < *end {
+                let (frame, left) = (frame.clone(), *end - now);
+                self.present(frame, now);
+                return left.min(KEEP_ALIVE);
+            }
+            self.notice = None;
+            self.last_widget = None;
+        }
+        if let Some(frame) = &self.remote {
+            let frame = (**frame).clone();
+            self.present(frame, now);
+            return KEEP_ALIVE;
+        }
         let since_sent = self.last_sent.map(|at| now.duration_since(at));
         if self.source == OledSource::Gif {
             let Some((clip, playback)) = &mut self.clip else {

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use gpui::{Context, div, prelude::*, px, relative};
 
-use super::components::{ButtonStyle, button, field, hint, labelled_slider, panel, slider, toggle};
+use super::components::{
+    ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle,
+};
 use super::keyboard::{ANALOG_UNIT, KeyTile, keyboard};
 use super::root::RootView;
 use super::theme;
@@ -18,6 +20,8 @@ pub struct ControllerState {
     pub gamepad: Option<Gamepad>,
     pub config: ControllerConfig,
     pub selected: BTreeSet<u8>,
+    /// Whether the buttons assign the second function of a fully pressed key.
+    pub editing_deep: bool,
 }
 
 impl RootView {
@@ -41,12 +45,18 @@ impl RootView {
 
     fn bind_selected(&mut self, target: Option<PadTarget>, cx: &mut Context<Self>) {
         let keys = std::mem::take(&mut self.controller.selected);
+        let deep = self.controller.editing_deep;
         self.edit_controller(
             |config| {
+                let bindings = if deep {
+                    &mut config.deep_bindings
+                } else {
+                    &mut config.bindings
+                };
                 for hid in keys {
                     match target {
-                        Some(target) => config.bindings.insert(hid, target),
-                        None => config.bindings.remove(&hid),
+                        Some(target) => bindings.insert(hid, target),
+                        None => bindings.remove(&hid),
                     };
                 }
             },
@@ -129,9 +139,16 @@ impl RootView {
                                 .get(&hid)
                                 .map(|target| target.label().into())
                                 .into_iter()
+                                .chain(
+                                    config
+                                        .deep_bindings
+                                        .get(&hid)
+                                        .map(|target| format!("+ {}", target.label()).into()),
+                                )
                                 .collect(),
                             selected: controller.selected.contains(&hid),
                             dimmed: !config.bindings.contains_key(&hid)
+                                && !config.deep_bindings.contains_key(&hid)
                                 && !controller.selected.contains(&hid),
                             ..Default::default()
                         },
@@ -160,7 +177,12 @@ impl RootView {
     /// Buttons that assign a controller input to the selected keys.
     fn render_targets(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = &self.controller.selected;
-        let bindings = &self.controller.config.bindings;
+        let deep = self.controller.editing_deep;
+        let bindings = if deep {
+            &self.controller.config.deep_bindings
+        } else {
+            &self.controller.config.bindings
+        };
         let current = selected.first().and_then(|hid| bindings.get(hid)).copied();
         let any_bound = selected.iter().any(|hid| bindings.contains_key(hid));
         let preset =
@@ -173,7 +195,13 @@ impl RootView {
                     ButtonStyle::Normal,
                     true,
                     cx.listener(move |this, _, _, cx| {
-                        this.edit_controller(|config| config.bindings = keys(), cx);
+                        this.edit_controller(
+                            |config| {
+                                config.bindings = keys();
+                                config.deep_bindings.clear();
+                            },
+                            cx,
+                        );
                     }),
                 )
             };
@@ -186,6 +214,20 @@ impl RootView {
             } else {
                 "Selected keys control:"
             }))
+            .when(!selected.is_empty(), |this| {
+                this.child(segmented(
+                    "pad-stage",
+                    &[
+                        (false, "When pressed"),
+                        (true, "In addition, when fully pressed"),
+                    ],
+                    deep,
+                    cx.listener(|this, deep: &bool, _, cx| {
+                        this.controller.editing_deep = *deep;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(if selected.is_empty() {
                 div()
                     .flex()
@@ -269,6 +311,15 @@ impl RootView {
                     config.button_point = value;
                 }),
             ))
+            .when(!config.deep_bindings.is_empty(), |this| {
+                this.child(labelled_slider(
+                    "Fully pressed at",
+                    percent(config.deep_point),
+                    depth("pad-deep", config.deep_point, |config, value| {
+                        config.deep_point = value;
+                    }),
+                ))
+            })
             .child(hint(
                 "Percentages are key travel. A curve above 1.0 gives finer control near the center. If full deflection is out of reach, calibrate the keys on the Analog page.",
             ))

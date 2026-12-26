@@ -19,11 +19,13 @@ use super::text_field::{TextField, TextFieldEvent};
 use super::titlebar::ICON_FONT;
 use super::{LaunchOptions, theme};
 use crate::analog::{AnalogFrame, ChannelSink};
-use crate::effects::{EffectRenderer, LightingConfig};
+use crate::audio::{self, AudioCapture};
+use crate::effects::{Effect, EffectRenderer, Indicator, LightingConfig, Live};
 use crate::gamepad::{ControllerConfig, Gamepad};
 use crate::hid::mock::MockInput;
 use crate::hid::worker::HidWorker;
 use crate::hid::{CaptureFilter, Connection, HidCommand, HidEvent, InterfaceInfo, Packet};
+use crate::hotkeys::{Hotkey, Hotkeys};
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::{GifInfo, OledCommand, OledEngine, OledEvent, OledSource};
 use crate::oled::framebuffer::FrameBuffer;
@@ -31,7 +33,9 @@ use crate::profile::ThemeMode;
 use crate::protocol::ReportKind;
 use crate::protocol::actuation::ActuationConfig;
 use crate::protocol::keys::Layout;
+use crate::remote::{self, RemoteServer};
 use crate::system::{self, InstalledLayout};
+use crate::update::{self, Update};
 
 /// Packets kept in the console.
 const MAX_PACKETS: usize = 2000;
@@ -69,6 +73,18 @@ impl Tab {
         (Self::Console, "HID console", "\u{E756}"),
     ];
     const DEVELOPER: usize = 2;
+}
+
+/// How often the microphone is checked while its indicator is used.
+const MICROPHONE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Progress of the search for a new version.
+#[derive(Default)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Done(Result<Update, String>),
 }
 
 const OWN_PROGRAM: &str = "openapex.exe";
@@ -153,6 +169,16 @@ pub struct RootView {
     pub(super) lighting: LightingState,
     pub(super) controller: ControllerState,
     pub(super) profiles: ProfileState,
+    /// Runs while the music effect is shown.
+    audio: Option<AudioCapture>,
+    remote: Option<RemoteServer>,
+    hotkeys: Option<Hotkeys>,
+    /// Indicators that are on, as the HID thread knows them.
+    indicators: BTreeSet<Indicator>,
+    microphone_muted: bool,
+    next_microphone_check: Instant,
+    /// Result of the last search for a new version.
+    pub(super) update: UpdateState,
 
     pub(super) console: ConsoleState,
     pub(super) console_input: Entity<TextField>,
@@ -252,8 +278,16 @@ impl RootView {
                 gamepad: Some(gamepad),
                 config: ControllerConfig::default(),
                 selected: BTreeSet::new(),
+                editing_deep: false,
             },
             profiles: ProfileState::new(options),
+            audio: None,
+            remote: None,
+            hotkeys: None,
+            indicators: BTreeSet::new(),
+            microphone_muted: false,
+            next_microphone_check: Instant::now(),
+            update: UpdateState::default(),
             console: ConsoleState {
                 packets: VecDeque::new(),
                 scroll: UniformListScrollHandle::new(),
@@ -269,6 +303,10 @@ impl RootView {
         this.restore_settings(options.profile.clone(), cx);
         this.refresh_labels();
         this.send_calibrations();
+        this.sync_services();
+        if this.profiles.settings.check_updates {
+            this.check_for_updates(cx);
+        }
         if let Some(path) = options.gif.clone() {
             this.oled.loading = Some(path.clone());
             this.send_oled(OledCommand::LoadGif { path, show: true });
@@ -283,6 +321,9 @@ impl RootView {
     /// Saves the settings and stops the background threads. Called before the application quits.
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.save_session(cx);
+        self.remote = None;
+        self.hotkeys = None;
+        self.audio = None;
         self.engine = None;
         self.hid = None;
         self.controller.gamepad = None;
@@ -365,10 +406,122 @@ impl RootView {
             self.analog = Some(frame);
             self.remember_layout(cx);
         }
+        self.follow_live_input();
+        for hotkey in self.pressed_hotkeys() {
+            self.cycle_profile(hotkey, cx);
+        }
+        if window_open && self.tab == Tab::Lighting {
+            let live = self.live();
+            if live != self.lighting.preview.live {
+                self.lighting.preview.live = live;
+                changed = true;
+            }
+        }
         changed |= window_open && self.animate_preview();
         if changed && window_open {
             cx.notify();
         }
+    }
+
+    /// Starts or stops what the settings ask for.
+    pub(super) fn sync_services(&mut self) {
+        let settings = &self.profiles.settings;
+        let (remote, hotkeys) = (settings.remote_control, settings.hotkeys);
+        if !remote {
+            self.remote = None;
+        } else if self.remote.is_none()
+            && let (Some(hid), Some(engine)) = (&self.hid, &self.engine)
+        {
+            match RemoteServer::spawn(remote::PIPE, hid.sender(), engine.sender()) {
+                Ok(server) => self.remote = Some(server),
+                Err(error) => self.show_error(format!("{error:#}")),
+            }
+        }
+        if !hotkeys {
+            self.hotkeys = None;
+        } else if self.hotkeys.is_none() {
+            match Hotkeys::spawn() {
+                Ok(hotkeys) => self.hotkeys = Some(hotkeys),
+                Err(error) => self.show_error(format!("{error:#}")),
+            }
+        }
+    }
+
+    fn pressed_hotkeys(&self) -> Vec<Hotkey> {
+        self.hotkeys
+            .iter()
+            .flat_map(|hotkeys| hotkeys.events().try_iter())
+            .collect()
+    }
+
+    /// Follows the lock keys, the microphone and the music as far as the lighting shows them.
+    fn follow_live_input(&mut self) {
+        let config = &self.lighting.config;
+        let visible = self.lighting.active && !self.dark;
+        if !visible || config.effect.kind != Effect::Music {
+            self.audio = None;
+        } else if self.audio.is_none()
+            && let Some(hid) = &self.hid
+        {
+            self.audio = Some(AudioCapture::spawn(hid.sender()));
+        }
+
+        let mut indicators = BTreeSet::new();
+        if visible && !config.indicators.is_empty() {
+            let [caps, num, scroll] = system::lock_keys();
+            let now = Instant::now();
+            if config.indicators.contains_key(&Indicator::MicMuted)
+                && now >= self.next_microphone_check
+            {
+                self.next_microphone_check = now + MICROPHONE_INTERVAL;
+                self.microphone_muted = audio::microphone_muted().unwrap_or(false);
+            }
+            for (indicator, on) in [
+                (Indicator::CapsLock, caps),
+                (Indicator::NumLock, num),
+                (Indicator::ScrollLock, scroll),
+                (Indicator::MicMuted, self.microphone_muted),
+            ] {
+                if on && config.indicators.contains_key(&indicator) {
+                    indicators.insert(indicator);
+                }
+            }
+        }
+        if indicators != self.indicators {
+            self.send_hid(HidCommand::SetIndicators(indicators.clone()));
+            self.indicators = indicators;
+        }
+    }
+
+    /// The same input the HID thread uses, for the preview.
+    fn live(&self) -> Live {
+        Live {
+            indicators: self.indicators.clone(),
+            levels: self
+                .audio
+                .as_ref()
+                .map(AudioCapture::levels)
+                .unwrap_or_default(),
+            remote: self
+                .remote
+                .as_ref()
+                .map(RemoteServer::colors)
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update = UpdateState::Checking;
+        let check = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = UpdateState::Done(result.map_err(|error| format!("{error:#}")));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Advances the lighting picture. Returns whether it has to be drawn again.

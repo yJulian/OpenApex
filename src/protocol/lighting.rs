@@ -107,7 +107,7 @@ impl LightingCommands {
 }
 
 /// Every key any supported board can light, as HID usage codes.
-fn led_keys() -> impl Iterator<Item = u8> {
+pub fn led_keys() -> impl Iterator<Item = u8> {
     (0x04..=0x64)
         .chain(0x87..=0x8B)
         .chain(0xE0..=0xE7)

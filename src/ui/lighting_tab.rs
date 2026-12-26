@@ -6,13 +6,15 @@ use std::time::Instant;
 use gpui::{Context, Entity, Rgba, div, prelude::*, px, rgb};
 
 use super::components::{
-    ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle,
+    ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle, tooltip,
 };
 use super::keyboard::{KeyTile, keyboard};
 use super::root::RootView;
 use super::text_field::TextField;
 use super::theme;
-use crate::effects::{Effect, EffectRenderer, LightingConfig, PressEffect};
+use crate::effects::{
+    Effect, EffectRenderer, Indicator, IndicatorKey, LightingConfig, MAX_PALETTE, PressEffect,
+};
 use crate::hid::HidCommand;
 use crate::protocol::keys::full_keys;
 use crate::protocol::lighting::Color;
@@ -32,6 +34,36 @@ const PRESETS: [Color; 10] = [
     Color::new(0, 0, 255),
     Color::new(140, 0, 255),
     Color::new(255, 0, 120),
+];
+
+/// Ready-made palettes; the first one stands for the built-in colors.
+const PALETTES: [(&str, &[Color]); 5] = [
+    ("Rainbow", &[]),
+    (
+        "Sunset",
+        &[
+            Color::new(255, 60, 0),
+            Color::new(255, 0, 90),
+            Color::new(110, 0, 200),
+        ],
+    ),
+    (
+        "Ocean",
+        &[
+            Color::new(0, 40, 255),
+            Color::new(0, 200, 255),
+            Color::new(0, 255, 150),
+        ],
+    ),
+    ("Neon", &[Color::new(255, 0, 200), Color::new(0, 220, 255)]),
+    (
+        "Lava",
+        &[
+            Color::new(255, 0, 0),
+            Color::new(255, 120, 0),
+            Color::new(60, 0, 0),
+        ],
+    ),
 ];
 
 const GROUPS: [(&str, &[u8]); 3] = [
@@ -64,6 +96,19 @@ pub struct LightingState {
 
 fn rgba(color: Color) -> Rgba {
     rgb(u32::from_be_bytes([0, color.r, color.g, color.b]))
+}
+
+/// Small clickable color.
+fn swatch(id: impl Into<gpui::ElementId>, color: Color) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(px(26.0))
+        .flex_none()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(rgba(color))
+        .cursor_pointer()
 }
 
 /// Black or white, whichever is readable on `color`.
@@ -236,7 +281,16 @@ impl RootView {
                     .gap_4()
                     .items_start()
                     .child(self.render_effects(cx).flex_1().min_w_0())
-                    .child(self.render_color_controls(cx).flex_1().min_w_0()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(self.render_color_controls(cx))
+                            .child(self.render_indicators(cx)),
+                    ),
             )
             .child(self.render_lighting_footer(support.is_available(), cx))
     }
@@ -263,19 +317,24 @@ impl RootView {
                     this.edit_lighting(|config| config.effect.kind = kind, cx);
                 }),
             ))
+            .when(effect.kind.uses_palette(), |this| {
+                this.child(self.render_palette(cx))
+            })
             .when(effect.kind != Effect::Static, |this| {
-                this.child(labelled_slider(
-                    "Speed",
-                    percent(effect.speed),
-                    slider(
-                        "effect-speed",
-                        effect.speed,
-                        cx.listener(|this, value: &f32, _, cx| {
-                            let value = *value;
-                            this.edit_lighting(|config| config.effect.speed = value, cx);
-                        }),
-                    ),
-                ))
+                this.when(effect.kind != Effect::Music, |this| {
+                    this.child(labelled_slider(
+                        "Speed",
+                        percent(effect.speed),
+                        slider(
+                            "effect-speed",
+                            effect.speed,
+                            cx.listener(|this, value: &f32, _, cx| {
+                                let value = *value;
+                                this.edit_lighting(|config| config.effect.speed = value, cx);
+                            }),
+                        ),
+                    ))
+                })
                 .child(toggle(
                     "effect-reverse",
                     "Reverse direction",
@@ -345,6 +404,146 @@ impl RootView {
                         this.edit_lighting(|config| config.brightness = value, cx);
                     }),
                 ),
+            ))
+    }
+
+    /// Colors of the effects that do not use the key colors.
+    fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = &self.lighting.config.palette;
+        let new_color = self.edited_color();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(PALETTES.iter().enumerate().map(|(i, &(name, colors))| {
+                        button(
+                            ("palette", i),
+                            name,
+                            if palette.as_slice() == colors {
+                                ButtonStyle::Active
+                            } else {
+                                ButtonStyle::Normal
+                            },
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                this.edit_lighting(|config| config.palette = colors.to_vec(), cx);
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(palette.iter().enumerate().map(|(i, &color)| {
+                        swatch(("palette-color", i), color)
+                            .tooltip(tooltip("Remove"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_lighting(
+                                    |config| {
+                                        config.palette.remove(i);
+                                    },
+                                    cx,
+                                );
+                            }))
+                    }))
+                    .child(button(
+                        "palette-add",
+                        format!("Add #{}", new_color.to_hex()),
+                        ButtonStyle::Normal,
+                        palette.len() < MAX_PALETTE,
+                        cx.listener(move |this, _, _, cx| {
+                            this.edit_lighting(|config| config.palette.push(new_color), cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn render_indicators(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let config = &self.lighting.config;
+        let selected = self.lighting.selected.first().copied();
+        let new_color = self.edited_color();
+        panel("Status keys")
+            .children(
+                Indicator::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (indicator, label, default_key))| {
+                        let current = config.indicators.get(&indicator).copied();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .h(px(32.0))
+                            .child(div().w(px(200.0)).flex_none().child(toggle(
+                                ("indicator", i),
+                                label,
+                                current.is_some(),
+                                true,
+                                cx.listener(move |this, on: &bool, _, cx| {
+                                    let on = *on;
+                                    this.edit_lighting(
+                                        |config| {
+                                            if on {
+                                                config.indicators.insert(
+                                                    indicator,
+                                                    IndicatorKey {
+                                                        key: default_key,
+                                                        color: Color::new(255, 0, 0),
+                                                    },
+                                                );
+                                            } else {
+                                                config.indicators.remove(&indicator);
+                                            }
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )))
+                            .when_some(current, |this, current| {
+                                let set = move |this: &mut Self,
+                                                value: IndicatorKey,
+                                                cx: &mut Context<Self>| {
+                                    this.edit_lighting(
+                                        |config| {
+                                            config.indicators.insert(indicator, value);
+                                        },
+                                        cx,
+                                    );
+                                };
+                                this.child(
+                                    swatch(("indicator-color", i), current.color)
+                                        .tooltip(tooltip("Use the color from above"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let color = new_color;
+                                            set(this, IndicatorKey { color, ..current }, cx);
+                                        })),
+                                )
+                                .child(
+                                    button(
+                                        ("indicator-key", i),
+                                        format!("Key: {}", self.labels.get(current.key)),
+                                        ButtonStyle::Normal,
+                                        selected.is_some(),
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(key) = selected {
+                                                set(this, IndicatorKey { key, ..current }, cx);
+                                            }
+                                        }),
+                                    )
+                                    .tooltip(tooltip("Use the selected key")),
+                                )
+                            })
+                    }),
+            )
+            .child(hint(
+                "A key gets this color while the state is on. Select a key in the picture to use another one.",
             ))
     }
 

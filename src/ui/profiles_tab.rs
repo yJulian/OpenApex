@@ -8,10 +8,11 @@ use anyhow::Result;
 use gpui::{Context, PathPromptOptions, div, prelude::*};
 
 use super::LaunchOptions;
-use super::components::{ButtonStyle, button, hint, panel};
+use super::components::{ButtonStyle, button, hint, panel, toggle};
 use super::root::RootView;
 use super::theme;
 use crate::hid::HidCommand;
+use crate::hotkeys::Hotkey;
 use crate::oled::engine::OledCommand;
 use crate::profile::{
     ActuationSection, AppRule, AppSettings, LightingSection, OledSection, Profile, Store,
@@ -245,6 +246,49 @@ impl RootView {
         cx.notify();
     }
 
+    pub fn quick_profiles(&self) -> &[PathBuf] {
+        &self.profiles.settings.quick_profiles
+    }
+
+    /// Loads a profile while the window may be closed, so the display tells what happened.
+    pub fn switch_profile(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let message = match self.open_profile(path, cx) {
+            Ok(()) => name,
+            Err(error) => {
+                self.show_error(format!("{error:#}"));
+                format!("Cannot load {name}")
+            }
+        };
+        self.send_oled(OledCommand::Notify(message));
+        cx.notify();
+    }
+
+    /// Goes to the next or previous quick profile.
+    pub(super) fn cycle_profile(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
+        let paths = &self.profiles.settings.quick_profiles;
+        let count = paths.len();
+        if count == 0 {
+            return;
+        }
+        let current = self
+            .profiles
+            .current
+            .as_ref()
+            .and_then(|(current, _)| paths.iter().position(|path| path == current));
+        let index = match (hotkey, current) {
+            (Hotkey::NextProfile, Some(index)) => (index + 1) % count,
+            (Hotkey::PreviousProfile, Some(index)) => (index + count - 1) % count,
+            (Hotkey::NextProfile, None) => 0,
+            (Hotkey::PreviousProfile, None) => count - 1,
+        };
+        self.switch_profile(paths[index].clone(), cx);
+    }
+
     /// Switches to the profile of the program in the foreground, and back.
     pub(super) fn follow_program(&mut self, program: &str, cx: &mut Context<Self>) {
         let active = self.profiles.rule.as_ref().map(|rule| &rule.program);
@@ -371,6 +415,7 @@ impl RootView {
             .gap_4()
             .child(self.render_current_profile(cx))
             .child(self.render_startup(cx))
+            .child(self.render_quick_profiles(cx))
             .child(self.render_rules(cx))
     }
 
@@ -436,6 +481,74 @@ impl RootView {
             )
             .child(hint(
                 "A profile contains colors, effects, actuation, controller and OLED settings. GIFs are referenced by their path, not embedded.",
+            ))
+    }
+
+    fn render_quick_profiles(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = &self.profiles.settings;
+        let current = self.profiles.current.as_ref().map(|(path, _)| path.clone());
+        let can_add = current
+            .as_ref()
+            .is_some_and(|path| !settings.quick_profiles.contains(path));
+        panel("Quick switching")
+            .child(hint(
+                "These profiles are in the menu of the tray icon. The display shows the name after switching.",
+            ))
+            .children(settings.quick_profiles.iter().enumerate().map(|(i, path)| {
+                let target = path.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(button(
+                        ("quick-remove", i),
+                        "Remove",
+                        ButtonStyle::Normal,
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.change_settings(
+                                |settings| {
+                                    settings.quick_profiles.remove(i);
+                                },
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(button(
+                        ("quick-open", i),
+                        file_name(path),
+                        if current.as_ref() == Some(path) {
+                            ButtonStyle::Active
+                        } else {
+                            ButtonStyle::Normal
+                        },
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.switch_profile(target.clone(), cx);
+                        }),
+                    ))
+            }))
+            .child(div().flex().child(button(
+                "quick-add",
+                "Add the open profile",
+                ButtonStyle::Normal,
+                can_add,
+                cx.listener(|this, _, _, cx| {
+                    if let Some((path, _)) = this.profiles.current.clone() {
+                        this.change_settings(|settings| settings.quick_profiles.push(path), cx);
+                    }
+                }),
+            )))
+            .child(toggle(
+                "hotkeys",
+                "Switch with Ctrl+Alt+Page Up / Page Down",
+                settings.hotkeys,
+                true,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.change_settings(|settings| settings.hotkeys = on, cx);
+                    this.sync_services();
+                }),
             ))
     }
 

@@ -212,8 +212,9 @@ impl Worker {
         }
         self.release_oled();
         // Static colors may stay, but an animation would freeze.
-        if self.lighting.as_ref().is_some_and(|c| c.is_animated()) {
-            self.handle(HidCommand::ReleaseLighting);
+        let animated = self.lighting.as_ref().is_some_and(|c| c.is_animated());
+        if animated || !self.effects.live.remote.is_empty() {
+            self.release_lighting();
         }
         self.hub.end_stream();
     }
@@ -373,7 +374,7 @@ impl Worker {
             HidCommand::SetDark(dark) if dark == self.dark => {}
             HidCommand::SetDark(dark) => {
                 self.dark = dark;
-                self.lighting_dirty = self.lighting.is_some();
+                self.lighting_dirty = self.shows_colors();
                 if dark {
                     self.release_keys();
                     self.pending_frame = self.oled_active.then(Box::default);
@@ -447,18 +448,27 @@ impl Worker {
                 self.lighting = Some(config);
                 self.lighting_dirty = true;
             }
+            HidCommand::SetIndicators(indicators) => {
+                self.effects.live.indicators = indicators;
+                self.lighting_dirty |= self.lighting.is_some();
+            }
+            HidCommand::SetLevels(levels) => self.effects.live.levels = levels,
+            HidCommand::SetRemoteColors(colors) if colors == self.effects.live.remote => {}
+            HidCommand::SetRemoteColors(colors) => {
+                self.effects.live.remote = colors;
+                if self.shows_colors() {
+                    self.lighting_dirty = true;
+                } else {
+                    self.release_lighting();
+                }
+            }
             HidCommand::ReleaseLighting => {
                 self.lighting = None;
-                self.lighting_dirty = false;
                 self.release_keys();
-                if let Some(link) = &mut self.link {
-                    link.shown_lighting = None;
-                }
-                if let Some(commands) = self.profile().and_then(|p| p.protocol.lighting())
-                    && let Err(error) =
-                        self.transmit(&commands.encode_release(), PacketOrigin::Control)
-                {
-                    self.lost(&error);
+                if self.shows_colors() {
+                    self.lighting_dirty = true;
+                } else {
+                    self.release_lighting();
                 }
             }
             HidCommand::SendRaw(report) => {
@@ -580,7 +590,7 @@ impl Worker {
         if let Some(link) = &self.link {
             self.emit(HidEvent::Connected(link.connection.clone()));
         }
-        self.lighting_dirty = self.lighting.is_some();
+        self.lighting_dirty = self.shows_colors();
     }
 
     fn disconnect(&mut self, reason: &str) {
@@ -615,6 +625,24 @@ impl Worker {
         self.oled_active = true;
     }
 
+    /// Whether the keyboard shows our colors instead of its own lighting.
+    fn shows_colors(&self) -> bool {
+        self.lighting.is_some() || !self.effects.live.remote.is_empty()
+    }
+
+    /// Returns to the keyboard's own lighting.
+    fn release_lighting(&mut self) {
+        self.lighting_dirty = false;
+        if let Some(link) = &mut self.link {
+            link.shown_lighting = None;
+        }
+        if let Some(commands) = self.profile().and_then(|p| p.protocol.lighting())
+            && let Err(error) = self.transmit(&commands.encode_release(), PacketOrigin::Control)
+        {
+            self.lost(&error);
+        }
+    }
+
     /// Sends the current colors. Animation frames are skipped while the picture stays the same.
     fn show_lighting(&mut self, requested: bool) {
         let now = Instant::now();
@@ -623,9 +651,12 @@ impl Worker {
         let Some(commands) = self.profile().and_then(|p| p.protocol.lighting()) else {
             return;
         };
-        let Some(config) = &self.lighting else {
-            return;
+        // Without own lighting, the keys no program has set are dark.
+        let dark_board = LightingConfig {
+            base: Color::default(),
+            ..Default::default()
         };
+        let config = self.lighting.as_deref().unwrap_or(&dark_board);
         self.effects.advance(config, elapsed);
         let report = if self.dark {
             commands.encode(|_| Color::default())
@@ -1063,6 +1094,27 @@ mod tests {
             input.set_depth(0x1A, depth);
             assert_eq!(next_key(), KeyEvent { hid: 0x1A, pressed });
         }
+    }
+
+    #[test]
+    fn other_programs_can_color_keys_without_own_lighting() {
+        let (worker, _input) = mocked();
+        let next = || {
+            wait_for(&worker, |event| match event {
+                HidEvent::Packet(packet) if packet.outgoing && packet.bytes[1] != 0x90 => {
+                    Some(packet.bytes)
+                }
+                _ => None,
+            })
+        };
+        // The first key of the frame is A.
+        let red = [(0x04, Color::new(255, 0, 0))].into();
+        worker.send(HidCommand::SetRemoteColors(red));
+        let frame = next();
+        assert_eq!(frame[1], 0x3A);
+        assert_eq!(frame[3..11], [0x04, 255, 0, 0, 0x05, 0, 0, 0]);
+        worker.send(HidCommand::SetRemoteColors(Default::default()));
+        assert_eq!(next()[1], 0x3B);
     }
 
     #[test]

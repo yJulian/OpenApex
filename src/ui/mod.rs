@@ -74,7 +74,7 @@ pub fn run(options: LaunchOptions, instance: Instance) {
 /// Serves the tray icon and feeds background events into the view.
 async fn main_loop(
     root: Entity<RootView>,
-    tray: Option<Tray>,
+    mut tray: Option<Tray>,
     instance: Instance,
     mut show_window: bool,
     cx: &mut AsyncApp,
@@ -117,8 +117,14 @@ async fn main_loop(
             for action in tray.iter().flat_map(Tray::poll) {
                 match action {
                     TrayAction::ShowWindow => show_window = true,
+                    TrayAction::OpenProfile(path) => {
+                        root.update(cx, |root, cx| root.switch_profile(path, cx));
+                    }
                     TrayAction::Quit => quit = true,
                 }
+            }
+            if let Some(tray) = &mut tray {
+                tray.set_profiles(root.read(cx).quick_profiles());
             }
             let is_open = !cx.windows().is_empty();
             quit |= was_open && !is_open && !root.read(cx).closes_to_tray();
@@ -172,7 +178,8 @@ mod tests {
 
     use super::root::Tab;
     use super::*;
-    use crate::effects::{Effect, PressEffect};
+    use crate::effects::{Effect, Indicator, IndicatorKey, PressEffect};
+    use crate::gamepad::PadTarget;
     use crate::hid::HidCommand;
     use crate::profile::{AppRule, Profile, ThemeMode};
     use crate::protocol::keys::Layout;
@@ -242,6 +249,15 @@ mod tests {
                         root.lighting.config.effect.kind = Effect::RainbowWave;
                         root.lighting.config.press.kind = PressEffect::Ripple;
                         root.controller.selected = [0x1A].into();
+                        root.controller.config.deep_bindings =
+                            [(0x1A, PadTarget::LeftStick)].into();
+                        root.lighting.config.palette = vec![Color::new(1, 2, 3)];
+                        root.lighting.config.indicators = Indicator::ALL
+                            .map(|(indicator, _, key)| {
+                                let color = Color::new(255, 0, 0);
+                                (indicator, IndicatorKey { key, color })
+                            })
+                            .into();
                         root.change_settings(
                             |settings| {
                                 settings.theme = theme;
@@ -311,6 +327,40 @@ mod tests {
         // The notch belongs to '#'.
         assert_eq!(at(13.6, 3.4), Some(0x32));
         assert_eq!(at(13.6, 2.4), Some(0x28));
+    }
+
+    #[gpui::test]
+    fn quick_profiles_are_cycled(cx: &mut TestAppContext) {
+        use crate::hotkeys::Hotkey::{NextProfile, PreviousProfile};
+
+        let (setup, cx) = open("quick", cx);
+        let root = &setup.root;
+        let colors = ["#110000", "#220000", "#330000"];
+        let paths = colors.map(|color| {
+            let path = setup.dir.join(format!("{}.openapex", &color[1..]));
+            let json = format!(
+                r#"{{"format":"openapex-profile","version":1,"lighting":{{"base":"{color}"}}}}"#
+            );
+            Profile::from_json(&json).unwrap().save(&path).unwrap();
+            path
+        });
+        root.update(cx, |root, cx| {
+            root.cycle_profile(NextProfile, cx);
+            root.change_settings(|settings| settings.quick_profiles = paths.to_vec(), cx);
+        });
+        for (hotkey, red) in [
+            (NextProfile, 0x11),
+            (NextProfile, 0x22),
+            (PreviousProfile, 0x11),
+            (PreviousProfile, 0x33),
+            (NextProfile, 0x11),
+        ] {
+            root.update(cx, |root, cx| root.cycle_profile(hotkey, cx));
+            assert_eq!(
+                root.read_with(cx, |root, _| root.lighting.config.base.r),
+                red
+            );
+        }
     }
 
     #[gpui::test]

@@ -4,22 +4,26 @@
 //! keys. [`EffectRenderer`] is pure apart from its clock, which the caller advances. The
 //! HID thread uses one instance for the keyboard and the UI another one for its preview.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::analog::KeyDepth;
+use crate::audio::{BANDS, Levels};
 use crate::key_events::KeyEvent;
 use crate::protocol::keys::{Layout, full_keys};
 use crate::protocol::lighting::Color;
+use crate::remote::KeyColors;
 
 /// Size of the full board in key units.
 const BOARD: (f32, f32) = (22.5, 6.0);
 /// Depth at which a key counts as pressed, and the one below which it is released again.
 const PRESS_DEPTH: f32 = 0.25;
 const RELEASE_DEPTH: f32 = 0.12;
+/// Most colors in a palette.
+pub const MAX_PALETTE: usize = 8;
 /// Ripples running at the same time.
 const MAX_RIPPLES: usize = 24;
 
@@ -38,10 +42,12 @@ pub enum Effect {
     Fire,
     Rain,
     Starlight,
+    /// Bars that follow the music the computer plays.
+    Music,
 }
 
 impl Effect {
-    pub const ALL: [(Self, &'static str); 9] = [
+    pub const ALL: [(Self, &'static str); 10] = [
         (Self::Static, "Static"),
         (Self::Breathing, "Breathing"),
         (Self::ColorCycle, "Color cycle"),
@@ -51,6 +57,7 @@ impl Effect {
         (Self::Fire, "Fire"),
         (Self::Rain, "Rain"),
         (Self::Starlight, "Starlight"),
+        (Self::Music, "Music"),
     ];
 
     /// Whether the configured key colors influence the picture.
@@ -58,6 +65,14 @@ impl Effect {
         matches!(
             self,
             Self::Static | Self::Breathing | Self::Rain | Self::Starlight
+        )
+    }
+
+    /// Whether [`LightingConfig::palette`] replaces the built-in colors.
+    pub fn uses_palette(self) -> bool {
+        matches!(
+            self,
+            Self::ColorCycle | Self::RainbowWave | Self::RainbowSwirl | Self::Aurora | Self::Music
         )
     }
 }
@@ -129,6 +144,35 @@ impl Default for PressConfig {
     }
 }
 
+/// Something a key can signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Indicator {
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    /// The default microphone is muted.
+    MicMuted,
+}
+
+impl Indicator {
+    /// Label and default key.
+    pub const ALL: [(Self, &'static str, u8); 4] = [
+        (Self::CapsLock, "Caps Lock on", 0x39),
+        (Self::NumLock, "Num Lock on", 0x53),
+        (Self::ScrollLock, "Scroll Lock on", 0x47),
+        (Self::MicMuted, "Microphone muted", 0x48),
+    ];
+}
+
+/// Where and how an [`Indicator`] is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndicatorKey {
+    #[serde(with = "crate::profile::hid_key")]
+    pub key: u8,
+    pub color: Color,
+}
+
 /// Everything that determines the colors of the board.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,7 +182,10 @@ pub struct LightingConfig {
     #[serde(rename = "keys", with = "crate::profile::hid_keys")]
     pub per_key: BTreeMap<u8, Color>,
     pub effect: EffectConfig,
+    /// Colors for the effects that have their own; empty for the built-in ones.
+    pub palette: Vec<Color>,
     pub press: PressConfig,
+    pub indicators: BTreeMap<Indicator, IndicatorKey>,
     /// `0.0..=1.0`, applied to everything.
     pub brightness: f32,
 }
@@ -149,7 +196,9 @@ impl Default for LightingConfig {
             base: Color::new(255, 255, 255),
             per_key: BTreeMap::new(),
             effect: EffectConfig::default(),
+            palette: Vec::new(),
             press: PressConfig::default(),
+            indicators: BTreeMap::new(),
             brightness: 1.0,
         }
     }
@@ -180,8 +229,24 @@ impl LightingConfig {
         self.needs_presses() && !self.needs_depths()
     }
 
+    /// Color at a position of the palette, which repeats after 1.
+    fn tint(&self, position: f32) -> Color {
+        let count = self.palette.len();
+        if count == 0 {
+            return hue(position);
+        }
+        let place = position.rem_euclid(1.0) * count as f32;
+        let index = place as usize;
+        mix(
+            self.palette[index % count],
+            self.palette[(index + 1) % count],
+            place.fract(),
+        )
+    }
+
     /// Brings values from files into range.
     pub fn sanitize(&mut self) {
+        self.palette.truncate(MAX_PALETTE);
         for value in [
             &mut self.brightness,
             &mut self.effect.speed,
@@ -279,8 +344,20 @@ struct Ripple {
     hue: f32,
 }
 
+/// What the picture depends on apart from settings, time and keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    /// Indicators that are currently on.
+    pub indicators: BTreeSet<Indicator>,
+    /// Loudness for [`Effect::Music`].
+    pub levels: Levels,
+    /// Colors set by other programs.
+    pub remote: KeyColors,
+}
+
 /// State of the running animation.
 pub struct EffectRenderer {
+    pub live: Live,
     /// Background time. Accumulated, so that changing the speed does not cause jumps.
     time: f32,
     press_time: f32,
@@ -294,6 +371,7 @@ pub struct EffectRenderer {
 impl Default for EffectRenderer {
     fn default() -> Self {
         Self {
+            live: Live::default(),
             time: 0.0,
             press_time: 0.0,
             depth: [0.0; 256],
@@ -378,9 +456,20 @@ impl EffectRenderer {
 
     /// Color of a key right now.
     pub fn color(&self, config: &LightingConfig, hid: u8) -> Color {
-        let background = self.background(config, hid);
-        let (color, amount) = self.press_layer(config, hid);
-        dim(mix(background, color, amount), config.brightness)
+        let indicator = config
+            .indicators
+            .iter()
+            .find(|(kind, on)| on.key == hid && self.live.indicators.contains(kind));
+        let color = if let Some((_, indicator)) = indicator {
+            indicator.color
+        } else if let Some(&color) = self.live.remote.get(&hid) {
+            color
+        } else {
+            let background = self.background(config, hid);
+            let (color, amount) = self.press_layer(config, hid);
+            mix(background, color, amount)
+        };
+        dim(color, config.brightness)
     }
 
     fn background(&self, config: &LightingConfig, hid: u8) -> Color {
@@ -390,18 +479,22 @@ impl EffectRenderer {
         match config.effect.kind {
             Effect::Static => own,
             Effect::Breathing => dim(own, 0.52 - 0.48 * (time * TAU * 0.25).cos()),
-            Effect::ColorCycle => hue(time * 0.1),
-            Effect::RainbowWave => hue((x + y * 0.5) / BOARD.0 - time * 0.25),
+            Effect::ColorCycle => config.tint(time * 0.1),
+            Effect::RainbowWave => config.tint((x + y * 0.5) / BOARD.0 - time * 0.25),
             Effect::RainbowSwirl => {
                 let (dx, dy) = (x - BOARD.0 / 2.0, (y - BOARD.1 / 2.0) * 2.0);
-                hue(dy.atan2(dx) / TAU + (dx.hypot(dy)) * 0.02 - time * 0.2)
+                config.tint(dy.atan2(dx) / TAU + (dx.hypot(dy)) * 0.02 - time * 0.2)
             }
             Effect::Aurora => {
                 let wave = (x * 0.35 + time).sin()
                     + (x * 0.17 - time * 0.7 + y * 0.5).sin()
                     + (y * 0.8 + time * 0.4).sin();
                 let glow = 0.55 + 0.45 * (x * 0.28 - time * 0.9 + y * 0.3).sin();
-                Color::from_hsv([(0.52 + wave * 0.09).rem_euclid(1.0), 0.95, glow])
+                if config.palette.is_empty() {
+                    Color::from_hsv([(0.52 + wave * 0.09).rem_euclid(1.0), 0.95, glow])
+                } else {
+                    dim(config.tint(0.5 + wave * 0.17), glow)
+                }
             }
             Effect::Fire => {
                 let flicker = 0.6 * noise(seed, time * 6.0) + 0.4 * noise(seed + 999, time * 11.0);
@@ -431,6 +524,18 @@ impl EffectRenderer {
                 let twinkle = noise(seed, time * 0.9);
                 let level = ((twinkle - 0.62) / 0.38).clamp(0.0, 1.0);
                 dim(own, 0.05 + 0.95 * level)
+            }
+            Effect::Music => {
+                let place = if config.effect.reverse {
+                    BOARD.0 - x
+                } else {
+                    x
+                } / BOARD.0;
+                let band = (place * BANDS as f32) as usize;
+                let height = self.live.levels[band.min(BANDS - 1)] * BOARD.1;
+                // The top key of a bar is dimmed to show parts of a row.
+                let level = (height - (BOARD.1 - y) + 0.5).clamp(0.0, 1.0);
+                dim(config.tint(place * 0.85), level)
             }
         }
     }
@@ -545,6 +650,8 @@ mod tests {
             let before = picture(&renderer);
             let mut lit = false;
             for _ in 0..60 {
+                // Comes from the speakers; the other effects ignore it.
+                renderer.live.levels = [0.8; BANDS];
                 renderer.advance(&config, 0.033);
                 lit |= picture(&renderer)
                     .iter()
@@ -600,6 +707,43 @@ mod tests {
         assert!(light.r > 0 && light.r < 255);
         renderer.release_keys();
         assert_eq!(renderer.color(&config, W), config.base);
+    }
+
+    #[test]
+    fn palette_blends_and_repeats() {
+        let mut config = config(Effect::RainbowWave, PressEffect::None);
+        config.palette = vec![Color::new(200, 0, 0), Color::new(0, 0, 200)];
+        assert_eq!(config.tint(0.0), Color::new(200, 0, 0));
+        assert_eq!(config.tint(0.25), Color::new(100, 0, 100));
+        assert_eq!(config.tint(0.5), Color::new(0, 0, 200));
+        assert_eq!(config.tint(-1.0), config.tint(2.0));
+        let renderer = EffectRenderer::default();
+        assert_eq!(renderer.color(&config, W).g, 0);
+    }
+
+    #[test]
+    fn indicators_cover_other_programs_and_those_the_effects() {
+        let mut config = config(Effect::RainbowWave, PressEffect::None);
+        let (white, green) = (Color::new(255, 255, 255), Color::new(0, 255, 0));
+        config.indicators.insert(
+            Indicator::CapsLock,
+            IndicatorKey {
+                key: W,
+                color: white,
+            },
+        );
+        let mut renderer = EffectRenderer::default();
+        renderer.live.remote = [(W, green), (P, green)].into();
+        assert_eq!(renderer.color(&config, W), green);
+        renderer.live.indicators.insert(Indicator::CapsLock);
+        assert_eq!(renderer.color(&config, W), white);
+        assert_eq!(renderer.color(&config, P), green);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r##""caps_lock":{"key":"0x1A""##), "{json}");
+        assert_eq!(
+            serde_json::from_str::<LightingConfig>(&json).unwrap(),
+            config
+        );
     }
 
     #[test]

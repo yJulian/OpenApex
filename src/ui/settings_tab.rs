@@ -3,11 +3,12 @@
 use gpui::{Context, div, prelude::*, px};
 
 use super::components::{ButtonStyle, button, field, hint, panel, segmented, toggle};
-use super::root::RootView;
+use super::root::{RootView, UpdateState};
 use super::theme;
 use crate::profile::ThemeMode;
 use crate::protocol::keys::Layout;
 use crate::system;
+use crate::update::{DOWNLOAD_PAGE, Update};
 
 fn layout_name(layout: Layout) -> &'static str {
     match layout {
@@ -181,6 +182,20 @@ impl RootView {
                 "Turns the display and the lighting dark while nobody uses the computer. This also protects the OLED from burn-in. The keyboard's own lighting is not affected.",
             ))
             .child(toggle(
+                "remote",
+                "Allow other programs to control the keyboard",
+                settings.remote_control,
+                true,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.change_settings(|settings| settings.remote_control = on, cx);
+                    this.sync_services();
+                }),
+            ))
+            .child(hint(
+                "Programs and scripts on this computer can then set key colors and the display. The README explains how; examples/remote.ps1 is a small example.",
+            ))
+            .child(toggle(
                 "developer",
                 "Show developer pages (device details, HID console)",
                 settings.developer,
@@ -192,10 +207,61 @@ impl RootView {
             ))
     }
 
+    fn render_update(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (message, available) = match &self.update {
+            UpdateState::Idle => (String::new(), false),
+            UpdateState::Checking => ("Checking...".to_owned(), false),
+            UpdateState::Done(Ok(Update::Available(version))) => {
+                (format!("Version {version} is available"), true)
+            }
+            UpdateState::Done(Ok(Update::UpToDate)) => ("This is the latest version".into(), false),
+            UpdateState::Done(Ok(Update::NoRelease)) => ("No public release found".into(), false),
+            UpdateState::Done(Err(error)) => (format!("Check failed: {error}"), false),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(toggle(
+                "check-updates",
+                "Ask GitHub for a new version at every start",
+                self.profiles.settings.check_updates,
+                true,
+                cx.listener(|this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.change_settings(|settings| settings.check_updates = on, cx);
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(button(
+                        "check-now",
+                        "Check now",
+                        ButtonStyle::Normal,
+                        !matches!(self.update, UpdateState::Checking),
+                        cx.listener(|this, _, _, cx| this.check_for_updates(cx)),
+                    ))
+                    .when(available, |this| {
+                        this.child(button(
+                            "download",
+                            "Download...",
+                            ButtonStyle::Primary,
+                            true,
+                            |_, _, cx| cx.open_url(DOWNLOAD_PAGE),
+                        ))
+                    })
+                    .child(div().text_color(theme::muted()).child(message)),
+            )
+    }
+
     fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dir = self.profiles.dir().to_path_buf();
         panel("About")
             .child(format!("OpenApex {}", env!("CARGO_PKG_VERSION")))
+            .child(self.render_update(cx))
             .child(hint(
                 "Open source under MIT or Apache-2.0. Not affiliated with or endorsed by SteelSeries.",
             ))
