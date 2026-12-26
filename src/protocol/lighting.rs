@@ -4,8 +4,6 @@
 //! feature report. Only the command byte differs. The firmware ignores keys the board does not
 //! have, keeps showing the last frame, and never stores it in flash.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use super::HidReport;
@@ -82,31 +80,6 @@ impl TryFrom<String> for Color {
     }
 }
 
-/// Colors of the whole board.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LightingConfig {
-    /// Color of every key without an own entry.
-    pub base: Color,
-    #[serde(rename = "keys", with = "crate::profile::hid_keys")]
-    pub per_key: BTreeMap<u8, Color>,
-}
-
-impl Default for LightingConfig {
-    fn default() -> Self {
-        Self {
-            base: Color::new(255, 255, 255),
-            per_key: BTreeMap::new(),
-        }
-    }
-}
-
-impl LightingConfig {
-    pub fn key(&self, hid: u8) -> Color {
-        self.per_key.get(&hid).copied().unwrap_or(self.base)
-    }
-}
-
 /// Command bytes of one firmware family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LightingCommands {
@@ -117,11 +90,12 @@ pub struct LightingCommands {
 }
 
 impl LightingCommands {
-    pub fn encode(self, config: &LightingConfig) -> HidReport {
+    /// `color` provides the color of each key.
+    pub fn encode(self, color: impl Fn(u8) -> Color) -> HidReport {
         let keys: Vec<u8> = led_keys().collect();
         let mut payload = vec![self.show, keys.len() as u8];
         for hid in keys {
-            let Color { r, g, b } = config.key(hid);
+            let Color { r, g, b } = color(hid);
             payload.extend([hid, r, g, b]);
         }
         HidReport::feature(&payload)
@@ -145,20 +119,21 @@ fn led_keys() -> impl Iterator<Item = u8> {
 mod tests {
     use super::*;
     use crate::protocol::ReportKind;
-    use crate::protocol::keys::full_rows;
+    use crate::protocol::keys::{Layout, full_keys};
 
     #[test]
     fn frame_layout() {
-        let mut config = LightingConfig {
-            base: Color::new(1, 2, 3),
-            ..Default::default()
-        };
-        config.per_key.insert(0x05, Color::new(255, 0, 16));
         let commands = LightingCommands {
             show: 0x3A,
             release: 0x3B,
         };
-        let report = commands.encode(&config);
+        let report = commands.encode(|hid| {
+            if hid == 0x05 {
+                Color::new(255, 0, 16)
+            } else {
+                Color::new(1, 2, 3)
+            }
+        });
         assert_eq!(report.kind, ReportKind::Feature);
         let count = led_keys().count();
         assert_eq!(report.bytes[..3], [0x00, 0x3A, count as u8]);
@@ -171,9 +146,9 @@ mod tests {
 
     #[test]
     fn every_drawn_key_is_sent() {
-        for iso in [false, true] {
-            for cap in full_rows(iso, true).iter().flatten() {
-                assert!(cap.hid == 0 || led_keys().any(|hid| hid == cap.hid));
+        for layout in [Layout::Ansi, Layout::Iso, Layout::Jis] {
+            for key in full_keys(layout, true) {
+                assert!(led_keys().any(|hid| hid == key.hid));
             }
         }
     }

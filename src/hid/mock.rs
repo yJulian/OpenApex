@@ -14,7 +14,7 @@ use super::{InterfaceInfo, ReportSizes, Transport};
 use crate::protocol::actuation::{MAX_MM, TABLE_GEN1};
 use crate::protocol::analog::gen1_reply;
 use crate::protocol::keys::{
-    SENSOR_GROUPS, SENSOR_KEYS, SENSORS_PER_GROUP, is_layout_specific, layout_rows,
+    Layout, SENSOR_GROUPS, SENSOR_KEYS, SENSORS_PER_GROUP, analog_keys, is_layout_specific,
 };
 use crate::protocol::{COMMAND_USAGE, COMMAND_USAGE_PAGE, HidReport, ReportKind, STEELSERIES_VID};
 
@@ -102,13 +102,9 @@ pub struct MockTransport {
 impl MockTransport {
     pub fn new(input: MockInput) -> Self {
         let mut positions = [None; SENSOR_KEYS.len()];
-        for (y, row) in layout_rows(false).iter().enumerate() {
-            let mut x = 0.0;
-            for cap in row {
-                if let Some(slot) = SENSOR_KEYS.iter().position(|&hid| hid == cap.hid) {
-                    positions[slot] = Some((x + cap.width / 2.0, y as f32));
-                }
-                x += cap.width;
+        for key in analog_keys(Layout::Ansi) {
+            if let Some(slot) = SENSOR_KEYS.iter().position(|&hid| hid == key.hid) {
+                positions[slot] = Some((key.x + key.width / 2.0, key.y));
             }
         }
         Self {

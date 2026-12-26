@@ -9,6 +9,7 @@ pub mod real;
 pub mod scan;
 pub mod worker;
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::time::Duration;
 
@@ -16,9 +17,10 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 
 use crate::analog::AnalogSink;
+use crate::analog::calibration::Spans;
+use crate::effects::LightingConfig;
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
-use crate::protocol::lighting::LightingConfig;
 use crate::protocol::{
     COMMAND_USAGE, COMMAND_USAGE_PAGE, Capabilities, HidReport, ReportKind, model_name, profile_for,
 };
@@ -96,6 +98,8 @@ pub enum PacketOrigin {
     Oled,
     /// Sensor polling.
     Analog,
+    /// Frames of an animated effect.
+    Effects,
     /// Input reports nobody asked for.
     Unsolicited,
 }
@@ -116,6 +120,7 @@ pub struct Packet {
 pub struct CaptureFilter {
     pub oled: bool,
     pub analog: bool,
+    pub effects: bool,
 }
 
 /// Requests to the HID thread.
@@ -134,6 +139,13 @@ pub enum HidCommand {
     SetAnalogPolling(bool),
     /// Measures the rest position of all keys again.
     Recalibrate,
+    /// Calibrated key ranges per PID. Replaces all earlier ones.
+    SetCalibrations(BTreeMap<u16, Spans>),
+    /// Starts to record the range of every key the user presses.
+    StartCalibration,
+    /// Uses the recorded ranges and reports them with [`HidEvent::Calibrated`].
+    FinishCalibration,
+    CancelCalibration,
     AddSink(Box<dyn AnalogSink>),
     ApplyActuation {
         config: ActuationConfig,
@@ -146,6 +158,8 @@ pub enum HidCommand {
     SetLighting(Box<LightingConfig>),
     /// Returns to the lighting stored on the keyboard.
     ReleaseLighting,
+    /// Turns the display and our lighting dark, or back on.
+    SetDark(bool),
     /// Sends user-provided bytes unchanged.
     SendRaw(HidReport),
     /// Issues `GET_REPORT(feature)` for a report ID.
@@ -169,8 +183,17 @@ pub struct Connection {
 pub enum HidEvent {
     Interfaces(Vec<InterfaceInfo>),
     Connected(Connection),
-    Disconnected { reason: String },
+    Disconnected {
+        reason: String,
+    },
     Packet(Packet),
+    /// Keys measured so far in a guided calibration.
+    CalibrationProgress(Vec<u8>),
+    Calibrated {
+        pid: u16,
+        is_mock: bool,
+        spans: Spans,
+    },
     Info(String),
     Error(String),
 }

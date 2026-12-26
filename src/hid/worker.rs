@@ -1,5 +1,6 @@
 //! The HID thread: owns the device, serializes all traffic and polls the sensors.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,12 +16,13 @@ use super::scan::{auto_connect_candidate, list_interfaces};
 use super::{
     CaptureFilter, Connection, HidCommand, HidEvent, InterfaceInfo, Packet, PacketOrigin, Transport,
 };
-use crate::analog::calibration::Calibrator;
+use crate::analog::calibration::{Calibrator, Spans};
 use crate::analog::{AnalogFrame, AnalogHub};
+use crate::effects::{EffectRenderer, LightingConfig};
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
 use crate::protocol::analog::parse_firmware;
-use crate::protocol::lighting::LightingConfig;
+use crate::protocol::lighting::Color;
 use crate::protocol::{DeviceProfile, HidReport, ReportKind, Support, profile_for};
 
 /// Shortest period of a full sensor sweep. A real Gen 1 board needs about 20 ms for its five
@@ -92,6 +94,10 @@ struct Link {
     calibrator: Option<Calibrator>,
     poll_failures: u32,
     sequence: u64,
+    /// Last colors the device received, to skip repeated frames of slow effects.
+    shown_lighting: Option<HidReport>,
+    /// Keys reported by the last [`HidEvent::CalibrationProgress`].
+    measured: usize,
 }
 
 struct Worker {
@@ -114,6 +120,13 @@ struct Worker {
     /// `lighting` has not reached the current device yet.
     lighting_dirty: bool,
     next_lighting: Instant,
+    effects: EffectRenderer,
+    effects_time: Instant,
+    calibrations: BTreeMap<u16, Spans>,
+    /// Display and lighting are dark because nobody is at the computer.
+    dark: bool,
+    /// Whether the display currently shows our frames.
+    oled_active: bool,
 }
 
 impl Worker {
@@ -135,6 +148,11 @@ impl Worker {
             lighting: None,
             lighting_dirty: false,
             next_lighting: Instant::now(),
+            effects: EffectRenderer::default(),
+            effects_time: Instant::now(),
+            calibrations: BTreeMap::new(),
+            dark: false,
+            oled_active: false,
         };
         if start_mocked {
             worker.scan();
@@ -183,6 +201,10 @@ impl Worker {
             self.step();
         }
         self.release_oled();
+        // Static colors may stay, but an animation would freeze.
+        if self.lighting.as_ref().is_some_and(|c| c.is_animated()) {
+            self.handle(HidCommand::ReleaseLighting);
+        }
         self.hub.end_stream();
     }
 
@@ -202,10 +224,11 @@ impl Worker {
         if let Some(frame) = self.pending_frame.take() {
             self.show_frame(&frame);
         }
-        if self.lighting_dirty && Instant::now() >= self.next_lighting {
+        let animated = !self.dark && self.lighting.as_ref().is_some_and(|c| c.is_animated());
+        if (self.lighting_dirty || animated) && Instant::now() >= self.next_lighting {
             self.next_lighting = Instant::now() + LIGHTING_INTERVAL;
-            self.lighting_dirty = false;
-            self.show_lighting();
+            let requested = std::mem::take(&mut self.lighting_dirty);
+            self.show_lighting(requested);
         }
         if self.is_polling() {
             if Instant::now() >= self.next_poll {
@@ -218,11 +241,31 @@ impl Worker {
     }
 
     fn is_polling(&self) -> bool {
-        self.polling
+        (self.polling || self.effects_need_presses())
             && self
                 .link
                 .as_ref()
                 .is_some_and(|link| link.calibrator.is_some())
+    }
+
+    fn effects_need_presses(&self) -> bool {
+        !self.dark && self.lighting.as_ref().is_some_and(|c| c.needs_presses())
+    }
+
+    fn calibrator(&mut self) -> Option<&mut Calibrator> {
+        self.link.as_mut()?.calibrator.as_mut()
+    }
+
+    /// Hands the stored ranges to the connected keyboard.
+    fn apply_calibration(&mut self) {
+        let Some(link) = &mut self.link else { return };
+        // The simulation shares its PID with a real board but not its sensors.
+        if let Some(calibrator) = &mut link.calibrator
+            && !link.connection.interface.is_mock
+        {
+            let spans = self.calibrations.get(&link.connection.interface.pid);
+            calibrator.set_spans(spans.cloned().unwrap_or_default());
+        }
     }
 
     fn handle(&mut self, command: HidCommand) {
@@ -249,7 +292,17 @@ impl Worker {
                 self.last_open_error = None;
                 self.next_scan = Instant::now();
             }
+            HidCommand::ShowFrame(_) if self.dark => {}
             HidCommand::ShowFrame(frame) => self.pending_frame = Some(frame),
+            HidCommand::SetDark(dark) if dark == self.dark => {}
+            HidCommand::SetDark(dark) => {
+                self.dark = dark;
+                self.lighting_dirty = self.lighting.is_some();
+                if dark {
+                    self.effects.release_keys();
+                    self.pending_frame = self.oled_active.then(Box::default);
+                }
+            }
             HidCommand::ReleaseOled => {
                 self.pending_frame = None;
                 self.release_oled();
@@ -264,8 +317,43 @@ impl Worker {
                 }
             }
             HidCommand::Recalibrate => {
-                if let Some(calibrator) = self.link.as_mut().and_then(|l| l.calibrator.as_mut()) {
+                if let Some(calibrator) = self.calibrator() {
                     calibrator.reset();
+                }
+            }
+            HidCommand::SetCalibrations(calibrations) => {
+                self.calibrations = calibrations;
+                self.apply_calibration();
+            }
+            HidCommand::StartCalibration => {
+                if let Some(link) = &mut self.link
+                    && let Some(calibrator) = &mut link.calibrator
+                {
+                    link.measured = 0;
+                    calibrator.start_calibration();
+                    self.emit(HidEvent::CalibrationProgress(Vec::new()));
+                }
+            }
+            HidCommand::CancelCalibration => {
+                if let Some(calibrator) = self.calibrator() {
+                    calibrator.cancel_calibration();
+                }
+            }
+            HidCommand::FinishCalibration => {
+                if let Some(link) = &mut self.link
+                    && let Some(calibrator) = &mut link.calibrator
+                {
+                    let spans = calibrator.finish_calibration();
+                    let interface = &link.connection.interface;
+                    let (pid, is_mock) = (interface.pid, interface.is_mock);
+                    if !is_mock {
+                        self.calibrations.insert(pid, spans.clone());
+                    }
+                    self.emit(HidEvent::Calibrated {
+                        pid,
+                        is_mock,
+                        spans,
+                    });
                 }
             }
             HidCommand::AddSink(sink) => self.hub.add(sink),
@@ -277,12 +365,19 @@ impl Worker {
                 Err(error) => self.error(&error),
             },
             HidCommand::SetLighting(config) => {
+                if !config.needs_presses() {
+                    self.effects.release_keys();
+                }
                 self.lighting = Some(config);
                 self.lighting_dirty = true;
             }
             HidCommand::ReleaseLighting => {
                 self.lighting = None;
                 self.lighting_dirty = false;
+                self.effects.release_keys();
+                if let Some(link) = &mut self.link {
+                    link.shown_lighting = None;
+                }
                 if let Some(commands) = self.profile().and_then(|p| p.protocol.lighting())
                     && let Err(error) =
                         self.transmit(&commands.encode_release(), PacketOrigin::Control)
@@ -385,7 +480,12 @@ impl Worker {
             calibrator,
             poll_failures: 0,
             sequence: 0,
+            shown_lighting: None,
+            measured: 0,
         });
+        self.oled_active = false;
+        self.effects.release_keys();
+        self.apply_calibration();
 
         if let Some(query) = self.profile().map(|p| p.protocol.firmware_query()) {
             let firmware = self
@@ -436,19 +536,47 @@ impl Worker {
                 return;
             }
         }
+        self.oled_active = true;
     }
 
-    fn show_lighting(&mut self) {
-        let commands = self.profile().and_then(|p| p.protocol.lighting());
-        if let (Some(commands), Some(config)) = (commands, &self.lighting) {
-            let report = commands.encode(config);
-            if let Err(error) = self.transmit(&report, PacketOrigin::Control) {
-                self.lost(&error);
+    /// Sends the current colors. Animation frames are skipped while the picture stays the same.
+    fn show_lighting(&mut self, requested: bool) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.effects_time).as_secs_f32();
+        self.effects_time = now;
+        let Some(commands) = self.profile().and_then(|p| p.protocol.lighting()) else {
+            return;
+        };
+        let Some(config) = &self.lighting else {
+            return;
+        };
+        self.effects.advance(config, elapsed);
+        let report = if self.dark {
+            commands.encode(|_| Color::default())
+        } else {
+            commands.encode(|hid| self.effects.color(config, hid))
+        };
+        let shown = self.link.as_ref().and_then(|l| l.shown_lighting.as_ref());
+        if !requested && shown == Some(&report) {
+            return;
+        }
+        let origin = if requested {
+            PacketOrigin::Control
+        } else {
+            PacketOrigin::Effects
+        };
+        match self.transmit(&report, origin) {
+            Ok(()) => {
+                if let Some(link) = &mut self.link {
+                    link.shown_lighting = Some(report);
+                }
             }
+            Err(error) => self.lost(&error),
         }
     }
 
     fn release_oled(&mut self) {
+        self.oled_active = false;
         if let Some(report) = self.profile().and_then(|p| p.protocol.release_oled())
             && let Err(error) = self.transmit(&report, PacketOrigin::Oled)
         {
@@ -537,11 +665,27 @@ impl Worker {
         link.poll_failures = 0;
         if let Some(keys) = link.calibrator.as_mut().and_then(|c| c.update(&samples)) {
             link.sequence += 1;
-            self.hub.publish(&AnalogFrame {
-                sequence: link.sequence,
-                timestamp: Instant::now(),
-                keys,
-            });
+            self.effects.set_depths(&keys);
+            if self.polling {
+                self.hub.publish(&AnalogFrame {
+                    sequence: link.sequence,
+                    timestamp: Instant::now(),
+                    keys,
+                });
+            }
+        }
+        let measured = link
+            .calibrator
+            .as_ref()
+            .filter(|calibrator| calibrator.is_calibrating())
+            .map(Calibrator::measured);
+        if let Some(measured) = measured
+            && measured.len() != link.measured
+        {
+            link.measured = measured.len();
+            self.emit(HidEvent::CalibrationProgress(
+                measured.into_keys().collect(),
+            ));
         }
     }
 
@@ -625,6 +769,7 @@ impl Worker {
         let wanted = match origin {
             PacketOrigin::Oled => self.capture.oled,
             PacketOrigin::Analog => self.capture.analog,
+            PacketOrigin::Effects => self.capture.effects,
             PacketOrigin::User | PacketOrigin::Control | PacketOrigin::Unsolicited => true,
         };
         if wanted {
@@ -720,7 +865,7 @@ mod tests {
         frame.set(0, 0, true);
         worker.send(HidCommand::SetCapture(CaptureFilter {
             oled: true,
-            analog: false,
+            ..Default::default()
         }));
         worker.send(HidCommand::ShowFrame(Box::new(frame)));
         let packet = wait_for(&worker, |event| match event {
@@ -771,6 +916,85 @@ mod tests {
                 .try_iter()
                 .all(|event| { !matches!(event, HidEvent::Packet(packet) if packet.outgoing) })
         );
+    }
+
+    #[test]
+    fn effects_animate_and_react_to_keys() {
+        use crate::effects::{Effect, PressEffect};
+
+        let (worker, input) = mocked();
+        worker.send(HidCommand::SetCapture(CaptureFilter {
+            effects: true,
+            ..Default::default()
+        }));
+        let next_frame = || {
+            wait_for(&worker, |event| match event {
+                HidEvent::Packet(packet) if packet.origin == PacketOrigin::Effects => {
+                    Some(packet.bytes)
+                }
+                _ => None,
+            })
+        };
+        let mut config = LightingConfig::default();
+        config.effect.kind = Effect::RainbowWave;
+        worker.send(HidCommand::SetLighting(Box::new(config.clone())));
+        assert_ne!(next_frame(), next_frame());
+
+        // A static picture only changes when a key is pressed, without anybody polling.
+        config.effect.kind = Effect::Static;
+        config.base = Color::new(1, 1, 1);
+        config.press.kind = PressEffect::Depth;
+        worker.send(HidCommand::SetLighting(Box::new(config)));
+        std::thread::sleep(Duration::from_millis(500));
+        worker.events().try_iter().for_each(drop);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(worker.events().is_empty());
+        input.set_depth(0x1A, 1.0);
+        let frame = next_frame();
+        let position = 3 + 4 * (0x1A - 0x04);
+        assert_eq!(frame[position], 0x1A);
+        assert!(frame[position + 1] > 1);
+    }
+
+    #[test]
+    fn dark_mode_blanks_lighting_and_restores_it() {
+        let (worker, _input) = mocked();
+        let next_color = || {
+            wait_for(&worker, |event| match event {
+                HidEvent::Packet(packet) if packet.bytes[1] == 0x3A => Some(packet.bytes[4]),
+                _ => None,
+            })
+        };
+        worker.send(HidCommand::SetLighting(Box::default()));
+        assert_eq!(next_color(), 255);
+        worker.send(HidCommand::SetDark(true));
+        assert_eq!(next_color(), 0);
+        worker.send(HidCommand::SetDark(false));
+        assert_eq!(next_color(), 255);
+    }
+
+    #[test]
+    fn guided_calibration_reports_progress_and_result() {
+        let (worker, input) = mocked();
+        let (sink, frames) = ChannelSink::new("test", 1024);
+        worker.send(HidCommand::AddSink(Box::new(sink)));
+        worker.send(HidCommand::SetAnalogPolling(true));
+        frames.recv_timeout(TIMEOUT).unwrap();
+        worker.send(HidCommand::StartCalibration);
+        input.set_depth(0x1A, 1.0);
+        wait_for(&worker, |event| match event {
+            HidEvent::CalibrationProgress(keys) => (keys == [0x1A]).then_some(()),
+            _ => None,
+        });
+        worker.send(HidCommand::FinishCalibration);
+        let spans = wait_for(&worker, |event| match event {
+            HidEvent::Calibrated { spans, is_mock, .. } => {
+                assert!(is_mock);
+                Some(spans)
+            }
+            _ => None,
+        });
+        assert!((2850..2950).contains(&spans[&0x1A]), "{spans:?}");
     }
 
     #[test]

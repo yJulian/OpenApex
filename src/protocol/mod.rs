@@ -231,9 +231,8 @@ pub fn profile_for(pid: u16) -> Option<DeviceProfile> {
     };
 
     match pid {
-        // The actuation frame was captured on 0x1614 only; the full-size board shares the
-        // firmware family but nobody has published a capture for it.
-        0x1610 => row("Apex Pro (Gen 1)", caps(V, V, E, U, V), 1, Arc::new(Gen1)),
+        // The actuation frame was captured on 0x1614 and confirmed to work on 0x1610.
+        0x1610 => row("Apex Pro (Gen 1)", caps(V, V, V, U, V), 1, Arc::new(Gen1)),
         0x1614 => row(
             "Apex Pro TKL (Gen 1)",
             caps(V, V, V, U, V),

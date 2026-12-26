@@ -2,9 +2,9 @@
 //!
 //! The HID worker turns raw sensor samples into an [`AnalogFrame`] and hands it to an
 //! [`AnalogHub`], which fans it out to every registered [`AnalogSink`]. The UI is just one such
-//! sink. A future controller mapper (for example on top of ViGEmBus) implements the same trait
-//! and is registered with [`HidCommand::AddSink`](crate::hid::HidCommand::AddSink); nothing in
-//! the HID or protocol layers has to change. No virtual controller is included today.
+//! sink, the virtual controller in [`crate::gamepad`] is another. Further consumers implement the
+//! same trait and are registered with [`HidCommand::AddSink`](crate::hid::HidCommand::AddSink);
+//! nothing in the HID or protocol layers has to change.
 
 pub mod calibration;
 

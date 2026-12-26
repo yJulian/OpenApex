@@ -1,0 +1,549 @@
+//! Lighting settings and animated effects.
+//!
+//! Two layers are combined: a background [`Effect`] and a [`PressEffect`] that reacts to the
+//! analog keys. [`EffectRenderer`] is pure apart from its clock, which the caller advances. The
+//! HID thread uses one instance for the keyboard and the UI another one for its preview.
+
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::analog::KeyDepth;
+use crate::protocol::keys::{Layout, full_keys};
+use crate::protocol::lighting::Color;
+
+/// Size of the full board in key units.
+const BOARD: (f32, f32) = (22.5, 6.0);
+/// Depth at which a key counts as pressed, and the one below which it is released again.
+const PRESS_DEPTH: f32 = 0.25;
+const RELEASE_DEPTH: f32 = 0.12;
+/// Ripples running at the same time.
+const MAX_RIPPLES: usize = 24;
+
+/// Animated background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// The configured colors, unchanged.
+    #[default]
+    Static,
+    Breathing,
+    ColorCycle,
+    RainbowWave,
+    RainbowSwirl,
+    Aurora,
+    Fire,
+    Rain,
+    Starlight,
+}
+
+impl Effect {
+    pub const ALL: [(Self, &'static str); 9] = [
+        (Self::Static, "Static"),
+        (Self::Breathing, "Breathing"),
+        (Self::ColorCycle, "Color cycle"),
+        (Self::RainbowWave, "Rainbow wave"),
+        (Self::RainbowSwirl, "Rainbow swirl"),
+        (Self::Aurora, "Aurora"),
+        (Self::Fire, "Fire"),
+        (Self::Rain, "Rain"),
+        (Self::Starlight, "Starlight"),
+    ];
+
+    /// Whether the configured key colors influence the picture.
+    pub fn uses_key_colors(self) -> bool {
+        matches!(
+            self,
+            Self::Static | Self::Breathing | Self::Rain | Self::Starlight
+        )
+    }
+}
+
+/// Reaction to key presses, drawn on top of the background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressEffect {
+    #[default]
+    None,
+    /// Pressed keys light up and fade out.
+    Fade,
+    /// A ring runs outwards from each pressed key.
+    Ripple,
+    /// Brightness follows how deep the key is pressed.
+    Depth,
+    /// Frequently used keys get warmer.
+    Heatmap,
+}
+
+impl PressEffect {
+    pub const ALL: [(Self, &'static str); 5] = [
+        (Self::None, "Off"),
+        (Self::Fade, "Fade"),
+        (Self::Ripple, "Ripple"),
+        (Self::Depth, "Key depth"),
+        (Self::Heatmap, "Heatmap"),
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectConfig {
+    pub kind: Effect,
+    /// `0.0..=1.0`
+    pub speed: f32,
+    pub reverse: bool,
+}
+
+impl Default for EffectConfig {
+    fn default() -> Self {
+        Self {
+            kind: Effect::default(),
+            speed: 0.5,
+            reverse: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PressConfig {
+    pub kind: PressEffect,
+    pub color: Color,
+    /// Use changing colors instead of `color`.
+    pub rainbow: bool,
+    /// `0.0..=1.0`
+    pub speed: f32,
+}
+
+impl Default for PressConfig {
+    fn default() -> Self {
+        Self {
+            kind: PressEffect::default(),
+            color: Color::new(255, 255, 255),
+            rainbow: false,
+            speed: 0.5,
+        }
+    }
+}
+
+/// Everything that determines the colors of the board.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightingConfig {
+    /// Color of every key without an own entry.
+    pub base: Color,
+    #[serde(rename = "keys", with = "crate::profile::hid_keys")]
+    pub per_key: BTreeMap<u8, Color>,
+    pub effect: EffectConfig,
+    pub press: PressConfig,
+    /// `0.0..=1.0`, applied to everything.
+    pub brightness: f32,
+}
+
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self {
+            base: Color::new(255, 255, 255),
+            per_key: BTreeMap::new(),
+            effect: EffectConfig::default(),
+            press: PressConfig::default(),
+            brightness: 1.0,
+        }
+    }
+}
+
+impl LightingConfig {
+    pub fn key(&self, hid: u8) -> Color {
+        self.per_key.get(&hid).copied().unwrap_or(self.base)
+    }
+
+    /// Whether the picture changes over time.
+    pub fn is_animated(&self) -> bool {
+        self.effect.kind != Effect::Static || self.needs_presses()
+    }
+
+    /// Whether the analog keys have to be read.
+    pub fn needs_presses(&self) -> bool {
+        self.press.kind != PressEffect::None
+    }
+
+    /// Brings values from files into range.
+    pub fn sanitize(&mut self) {
+        for value in [
+            &mut self.brightness,
+            &mut self.effect.speed,
+            &mut self.press.speed,
+        ] {
+            *value = value.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Centers of all keys in key units. Keys without a known place are in the middle.
+static POSITIONS: LazyLock<[(f32, f32); 256]> = LazyLock::new(|| {
+    let mut positions = [(BOARD.0 / 2.0, BOARD.1 / 2.0); 256];
+    // The later layouts only add their special keys or move shared ones slightly.
+    for layout in [Layout::Jis, Layout::Ansi, Layout::Iso] {
+        for key in full_keys(layout, true) {
+            positions[usize::from(key.hid)] = (key.x + key.width / 2.0, key.y + key.height / 2.0);
+        }
+    }
+    positions
+});
+
+/// Steps per second for a speed setting; 0.5 is about 1.
+fn rate(speed: f32) -> f32 {
+    0.2 * 25f32.powf(speed)
+}
+
+fn hue(hue: f32) -> Color {
+    Color::from_hsv([hue.rem_euclid(1.0), 1.0, 1.0])
+}
+
+fn mix(from: Color, to: Color, amount: f32) -> Color {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel =
+        |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
+    Color::new(
+        channel(from.r, to.r),
+        channel(from.g, to.g),
+        channel(from.b, to.b),
+    )
+}
+
+fn dim(color: Color, amount: f32) -> Color {
+    mix(Color::new(0, 0, 0), color, amount)
+}
+
+/// Deterministic pseudo-random value in `0.0..1.0`.
+fn hash(a: i32, b: i32) -> f32 {
+    let mut x = (a.wrapping_mul(374_761_393)).wrapping_add(b.wrapping_mul(668_265_263)) as u32;
+    x = (x ^ (x >> 13)).wrapping_mul(1_274_126_177);
+    ((x ^ (x >> 16)) & 0xFFFF) as f32 / 65536.0
+}
+
+/// [`hash`] interpolated over time.
+fn noise(seed: i32, time: f32) -> f32 {
+    let step = time.floor();
+    let t = time - step;
+    let t = t * t * (3.0 - 2.0 * t);
+    let (a, b) = (hash(seed, step as i32), hash(seed, step as i32 + 1));
+    a + (b - a) * t
+}
+
+struct Ripple {
+    origin: (f32, f32),
+    age: f32,
+    hue: f32,
+}
+
+/// State of the running animation.
+pub struct EffectRenderer {
+    /// Background time. Accumulated, so that changing the speed does not cause jumps.
+    time: f32,
+    press_time: f32,
+    depth: [f32; 256],
+    held: [bool; 256],
+    glow: [f32; 256],
+    heat: [f32; 256],
+    ripples: Vec<Ripple>,
+}
+
+impl Default for EffectRenderer {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            press_time: 0.0,
+            depth: [0.0; 256],
+            held: [false; 256],
+            glow: [0.0; 256],
+            heat: [0.0; 256],
+            ripples: Vec::new(),
+        }
+    }
+}
+
+impl EffectRenderer {
+    /// Feeds the current depth of the analog keys.
+    pub fn set_depths(&mut self, keys: &[KeyDepth]) {
+        for key in keys {
+            let i = usize::from(key.hid);
+            self.depth[i] = key.depth;
+            if self.held[i] {
+                self.held[i] = key.depth > RELEASE_DEPTH;
+            } else if key.depth >= PRESS_DEPTH {
+                self.held[i] = true;
+                self.heat[i] = (self.heat[i] + 0.12).min(1.0);
+                if self.ripples.len() == MAX_RIPPLES {
+                    self.ripples.remove(0);
+                }
+                self.ripples.push(Ripple {
+                    origin: POSITIONS[i],
+                    age: 0.0,
+                    hue: self.press_time * 0.37,
+                });
+            }
+        }
+    }
+
+    /// All keys are up; called when no more depths will arrive.
+    pub fn release_keys(&mut self) {
+        self.depth = [0.0; 256];
+        self.held = [false; 256];
+    }
+
+    /// Advances the animation.
+    pub fn advance(&mut self, config: &LightingConfig, seconds: f32) {
+        // After a pause continue where it stopped.
+        let seconds = seconds.clamp(0.0, 0.25);
+        let direction = if config.effect.reverse { -1.0 } else { 1.0 };
+        self.time += seconds * rate(config.effect.speed) * direction;
+        self.press_time += seconds;
+        let step = seconds * rate(config.press.speed);
+        for (glow, held) in self.glow.iter_mut().zip(&self.held) {
+            *glow = if *held {
+                1.0
+            } else {
+                (*glow - step * 1.5).max(0.0)
+            };
+        }
+        for heat in &mut self.heat {
+            *heat = (*heat - step * 0.02).max(0.0);
+        }
+        for ripple in &mut self.ripples {
+            ripple.age += step;
+        }
+        self.ripples.retain(|ripple| ripple.age < 1.6);
+    }
+
+    /// Color of a key right now.
+    pub fn color(&self, config: &LightingConfig, hid: u8) -> Color {
+        let background = self.background(config, hid);
+        let (color, amount) = self.press_layer(config, hid);
+        dim(mix(background, color, amount), config.brightness)
+    }
+
+    fn background(&self, config: &LightingConfig, hid: u8) -> Color {
+        let (x, y) = POSITIONS[usize::from(hid)];
+        let (seed, time) = (i32::from(hid), self.time);
+        let own = config.key(hid);
+        match config.effect.kind {
+            Effect::Static => own,
+            Effect::Breathing => dim(own, 0.52 - 0.48 * (time * TAU * 0.25).cos()),
+            Effect::ColorCycle => hue(time * 0.1),
+            Effect::RainbowWave => hue((x + y * 0.5) / BOARD.0 - time * 0.25),
+            Effect::RainbowSwirl => {
+                let (dx, dy) = (x - BOARD.0 / 2.0, (y - BOARD.1 / 2.0) * 2.0);
+                hue(dy.atan2(dx) / TAU + (dx.hypot(dy)) * 0.02 - time * 0.2)
+            }
+            Effect::Aurora => {
+                let wave = (x * 0.35 + time).sin()
+                    + (x * 0.17 - time * 0.7 + y * 0.5).sin()
+                    + (y * 0.8 + time * 0.4).sin();
+                let glow = 0.55 + 0.45 * (x * 0.28 - time * 0.9 + y * 0.3).sin();
+                Color::from_hsv([(0.52 + wave * 0.09).rem_euclid(1.0), 0.95, glow])
+            }
+            Effect::Fire => {
+                let flicker = 0.6 * noise(seed, time * 6.0) + 0.4 * noise(seed + 999, time * 11.0);
+                let heat = (0.15 + y / BOARD.1 * 0.75 + (flicker - 0.5) * 0.9).clamp(0.0, 1.0);
+                // Black, red, orange, yellow.
+                Color::from_hsv([heat * heat * 0.14, 1.0, (heat * 1.6).min(1.0)])
+            }
+            Effect::Rain => {
+                let column = x.round() as i32;
+                let speed = 2.5 + 3.0 * hash(column, 1);
+                let length = BOARD.1 + 6.0;
+                let head = (time * speed + hash(column, 2) * length).rem_euclid(length);
+                // Distance behind the drop, against its direction.
+                let behind = if config.effect.reverse {
+                    y - (BOARD.1 - head)
+                } else {
+                    head - y
+                };
+                let level = if behind < 0.0 {
+                    0.0
+                } else {
+                    (1.0 - behind / 3.5).max(0.0)
+                };
+                dim(own, 0.04 + 0.96 * level * level)
+            }
+            Effect::Starlight => {
+                let twinkle = noise(seed, time * 0.9);
+                let level = ((twinkle - 0.62) / 0.38).clamp(0.0, 1.0);
+                dim(own, 0.05 + 0.95 * level)
+            }
+        }
+    }
+
+    /// Color of the press layer and how much it covers the background.
+    fn press_layer(&self, config: &LightingConfig, hid: u8) -> (Color, f32) {
+        let press = &config.press;
+        let i = usize::from(hid);
+        let own = |shift: f32| {
+            if press.rainbow {
+                hue(self.press_time * 0.15 + shift)
+            } else {
+                press.color
+            }
+        };
+        let (x, y) = POSITIONS[i];
+        match press.kind {
+            PressEffect::None => (press.color, 0.0),
+            PressEffect::Fade => (own(x / BOARD.0), self.glow[i]),
+            PressEffect::Depth => {
+                // Travel is mostly short, so make the first part visible.
+                let level = self.depth[i].clamp(0.0, 1.0);
+                let color = if press.rainbow {
+                    // Green when barely touched, red at the bottom.
+                    hue(0.33 * (1.0 - level))
+                } else {
+                    press.color
+                };
+                (color, level.sqrt())
+            }
+            PressEffect::Heatmap => {
+                let heat = self.heat[i];
+                (
+                    hue(0.66 * (1.0 - heat)),
+                    if heat > 0.0 { 0.85 } else { 0.0 },
+                )
+            }
+            PressEffect::Ripple => self
+                .ripples
+                .iter()
+                .map(|ripple| {
+                    let distance = (x - ripple.origin.0).hypot(y - ripple.origin.1);
+                    let ring = 1.0 - (distance - ripple.age * 9.0).abs() / 1.4;
+                    let strength = ring.max(0.0) * (1.0 - ripple.age / 1.6);
+                    let color = if press.rainbow {
+                        hue(ripple.hue + distance * 0.05)
+                    } else {
+                        press.color
+                    };
+                    (color, strength)
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap_or((press.color, 0.0)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: u8 = 0x1A;
+    const P: u8 = 0x13;
+
+    fn config(effect: Effect, press: PressEffect) -> LightingConfig {
+        LightingConfig {
+            base: Color::new(0, 0, 200),
+            effect: EffectConfig {
+                kind: effect,
+                ..Default::default()
+            },
+            press: PressConfig {
+                kind: press,
+                color: Color::new(255, 0, 0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn press(renderer: &mut EffectRenderer, hid: u8, depth: f32) {
+        renderer.set_depths(&[KeyDepth { hid, raw: 0, depth }]);
+    }
+
+    #[test]
+    fn static_shows_key_colors_and_brightness() {
+        let mut config = config(Effect::Static, PressEffect::None);
+        config.per_key.insert(W, Color::new(100, 50, 0));
+        let renderer = EffectRenderer::default();
+        assert!(!config.is_animated());
+        assert_eq!(renderer.color(&config, P), config.base);
+        config.brightness = 0.5;
+        assert_eq!(renderer.color(&config, W), Color::new(50, 25, 0));
+    }
+
+    #[test]
+    fn every_background_moves_and_differs_from_black() {
+        for (effect, name) in Effect::ALL.into_iter().skip(1) {
+            let config = config(effect, PressEffect::None);
+            assert!(config.is_animated());
+            let mut renderer = EffectRenderer::default();
+            let keys: Vec<u8> = (0x04..=0x31).collect();
+            let picture = |renderer: &EffectRenderer| {
+                keys.iter()
+                    .map(|&hid| renderer.color(&config, hid))
+                    .collect::<Vec<_>>()
+            };
+            let before = picture(&renderer);
+            let mut lit = false;
+            for _ in 0..60 {
+                renderer.advance(&config, 0.033);
+                lit |= picture(&renderer)
+                    .iter()
+                    .any(|color| color.r.max(color.g).max(color.b) > 100);
+            }
+            assert_ne!(before, picture(&renderer), "{name}");
+            assert!(lit, "{name}");
+        }
+    }
+
+    #[test]
+    fn fade_lights_the_key_and_ends() {
+        let config = config(Effect::Static, PressEffect::Fade);
+        let mut renderer = EffectRenderer::default();
+        press(&mut renderer, W, 1.0);
+        renderer.advance(&config, 0.03);
+        assert_eq!(renderer.color(&config, W), config.press.color);
+        assert_eq!(renderer.color(&config, P), config.base);
+        press(&mut renderer, W, 0.0);
+        for _ in 0..100 {
+            renderer.advance(&config, 0.03);
+        }
+        assert_eq!(renderer.color(&config, W), config.base);
+    }
+
+    #[test]
+    fn ripple_reaches_other_keys_later_and_ends() {
+        let config = config(Effect::Static, PressEffect::Ripple);
+        let mut renderer = EffectRenderer::default();
+        press(&mut renderer, W, 1.0);
+        renderer.advance(&config, 0.01);
+        assert_ne!(renderer.color(&config, W), config.base);
+        assert_eq!(renderer.color(&config, P), config.base);
+        let mut seen = false;
+        for _ in 0..100 {
+            // Holding the key must not start new ripples.
+            press(&mut renderer, W, 1.0);
+            renderer.advance(&config, 0.03);
+            seen |= renderer.color(&config, P) != config.base;
+        }
+        assert!(seen);
+        assert!(renderer.ripples.is_empty());
+    }
+
+    #[test]
+    fn depth_follows_the_key() {
+        let config = config(Effect::Static, PressEffect::Depth);
+        let mut renderer = EffectRenderer::default();
+        press(&mut renderer, W, 0.3);
+        let light = renderer.color(&config, W);
+        press(&mut renderer, W, 1.0);
+        assert_eq!(renderer.color(&config, W), config.press.color);
+        assert!(light.r > 0 && light.r < 255);
+        renderer.release_keys();
+        assert_eq!(renderer.color(&config, W), config.base);
+    }
+
+    #[test]
+    fn old_profiles_without_effects_are_static() {
+        let config: LightingConfig = serde_json::from_str(r##"{"base":"#112233"}"##).unwrap();
+        assert!(!config.is_animated());
+        assert_eq!(config.brightness, 1.0);
+    }
+}
