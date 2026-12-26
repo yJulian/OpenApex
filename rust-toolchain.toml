@@ -1,0 +1,5 @@
+# The MSVC host is required: GPUI's Windows backend does not support the GNU ABI.
+[toolchain]
+channel = "1.100.1"
+targets = ["x86_64-pc-windows-msvc"]
+components = ["rustfmt", "clippy"]

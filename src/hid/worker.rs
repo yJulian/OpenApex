@@ -1,0 +1,791 @@
+//! The HID thread: owns the device, serializes all traffic and polls the sensors.
+
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Local;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
+use hidapi::HidApi;
+
+use super::mock::{MockInput, MockTransport, mock_interface};
+use super::real::RealTransport;
+use super::scan::{auto_connect_candidate, list_interfaces};
+use super::{
+    CaptureFilter, Connection, HidCommand, HidEvent, InterfaceInfo, Packet, PacketOrigin, Transport,
+};
+use crate::analog::calibration::Calibrator;
+use crate::analog::{AnalogFrame, AnalogHub};
+use crate::oled::framebuffer::FrameBuffer;
+use crate::protocol::actuation::ActuationConfig;
+use crate::protocol::analog::parse_firmware;
+use crate::protocol::lighting::LightingConfig;
+use crate::protocol::{DeviceProfile, HidReport, ReportKind, Support, profile_for};
+
+/// Shortest period of a full sensor sweep. A real Gen 1 board needs about 20 ms for its five
+/// request/reply round trips, which limits it to 50 Hz.
+const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// How often the idle loop looks for unsolicited input reports.
+const IDLE_INTERVAL: Duration = Duration::from_millis(10);
+/// Shortest time between color updates, the rate of the vendor software.
+const LIGHTING_INTERVAL: Duration = Duration::from_millis(33);
+/// Longest wait for a reply. Replies normally arrive within 2 ms.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(150);
+/// Pause between attempts to find a keyboard.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+/// Consecutive bad sweeps after which polling is given up.
+const MAX_POLL_FAILURES: u32 = 10;
+
+/// Handle of the running worker. Dropping it stops the thread.
+pub struct HidWorker {
+    commands: Sender<HidCommand>,
+    events: Receiver<HidEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HidWorker {
+    /// Starts the thread. With `start_mocked` it opens the simulated keyboard right away,
+    /// otherwise it connects to the first supported device.
+    pub fn spawn(mock_input: MockInput, start_mocked: bool) -> Self {
+        let (commands, command_rx) = unbounded();
+        // Events beyond this backlog are dropped; losing log lines beats growing without bound.
+        let (event_tx, events) = bounded(4096);
+        let thread = std::thread::Builder::new()
+            .name("hid-worker".into())
+            .spawn(move || Worker::new(event_tx, mock_input, start_mocked).run(&command_rx))
+            .expect("failed to spawn the HID thread");
+        Self {
+            commands,
+            events,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn send(&self, command: HidCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    /// A sender for other producers, such as the OLED engine.
+    pub fn sender(&self) -> Sender<HidCommand> {
+        self.commands.clone()
+    }
+
+    pub fn events(&self) -> &Receiver<HidEvent> {
+        &self.events
+    }
+}
+
+impl Drop for HidWorker {
+    fn drop(&mut self) {
+        self.send(HidCommand::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Link {
+    transport: Box<dyn Transport>,
+    connection: Connection,
+    profile: Option<DeviceProfile>,
+    calibrator: Option<Calibrator>,
+    poll_failures: u32,
+    sequence: u64,
+}
+
+struct Worker {
+    events: Sender<HidEvent>,
+    mock_input: MockInput,
+    api: Option<HidApi>,
+    interfaces: Vec<InterfaceInfo>,
+    link: Option<Link>,
+    /// Reconnect to real hardware whenever nothing is connected.
+    auto_connect: bool,
+    next_scan: Instant,
+    last_open_error: Option<String>,
+    polling: bool,
+    next_poll: Instant,
+    hub: AnalogHub,
+    capture: CaptureFilter,
+    pending_frame: Option<Box<FrameBuffer>>,
+    /// Colors the user wants; `None` leaves the keyboard's own lighting alone.
+    lighting: Option<Box<LightingConfig>>,
+    /// `lighting` has not reached the current device yet.
+    lighting_dirty: bool,
+    next_lighting: Instant,
+}
+
+impl Worker {
+    fn new(events: Sender<HidEvent>, mock_input: MockInput, start_mocked: bool) -> Self {
+        let mut worker = Self {
+            events,
+            mock_input,
+            api: None,
+            interfaces: Vec::new(),
+            link: None,
+            auto_connect: !start_mocked,
+            next_scan: Instant::now(),
+            last_open_error: None,
+            polling: false,
+            next_poll: Instant::now(),
+            hub: AnalogHub::default(),
+            capture: CaptureFilter::default(),
+            pending_frame: None,
+            lighting: None,
+            lighting_dirty: false,
+            next_lighting: Instant::now(),
+        };
+        if start_mocked {
+            worker.scan();
+            worker.connect_mock();
+        }
+        worker
+    }
+
+    fn run(mut self, commands: &Receiver<HidCommand>) {
+        loop {
+            let now = Instant::now();
+            let wait = if self.link.is_none() {
+                self.next_scan.saturating_duration_since(now)
+            } else if self.is_polling() {
+                self.next_poll.saturating_duration_since(now)
+            } else {
+                IDLE_INTERVAL
+            };
+            let received = if self.is_polling() {
+                // `recv_timeout` rounds up to the 15.6 ms system tick on Windows, whereas
+                // `sleep` uses a high-resolution timer.
+                std::thread::sleep(wait);
+                commands.try_recv().map_err(|error| match error {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
+            } else {
+                commands.recv_timeout(wait)
+            };
+            match received {
+                Ok(HidCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(command) => self.handle(command),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let mut shutdown = false;
+            while let Ok(command) = commands.try_recv() {
+                if matches!(command, HidCommand::Shutdown) {
+                    shutdown = true;
+                    break;
+                }
+                self.handle(command);
+            }
+            if shutdown {
+                break;
+            }
+            self.step();
+        }
+        self.release_oled();
+        self.hub.end_stream();
+    }
+
+    fn step(&mut self) {
+        if self.link.is_none() {
+            // Nothing to show frames on; keep only fresh ones for the next connection.
+            self.pending_frame = None;
+            if Instant::now() >= self.next_scan {
+                self.next_scan = Instant::now() + RECONNECT_INTERVAL;
+                self.scan();
+                if self.auto_connect {
+                    self.connect_first_supported();
+                }
+            }
+            return;
+        }
+        if let Some(frame) = self.pending_frame.take() {
+            self.show_frame(&frame);
+        }
+        if self.lighting_dirty && Instant::now() >= self.next_lighting {
+            self.next_lighting = Instant::now() + LIGHTING_INTERVAL;
+            self.lighting_dirty = false;
+            self.show_lighting();
+        }
+        if self.is_polling() {
+            if Instant::now() >= self.next_poll {
+                self.next_poll = Instant::now() + POLL_INTERVAL;
+                self.poll_sensors();
+            }
+        } else {
+            self.drain_input();
+        }
+    }
+
+    fn is_polling(&self) -> bool {
+        self.polling
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.calibrator.is_some())
+    }
+
+    fn handle(&mut self, command: HidCommand) {
+        match command {
+            HidCommand::Rescan => {
+                self.scan();
+                if self.link.is_none() && self.auto_connect {
+                    self.connect_first_supported();
+                }
+            }
+            HidCommand::Connect(interface) => {
+                self.auto_connect = false;
+                self.disconnect("switching device");
+                self.connect_real(&interface);
+            }
+            HidCommand::ConnectMock => {
+                self.auto_connect = false;
+                self.disconnect("switching to the simulated keyboard");
+                self.connect_mock();
+            }
+            HidCommand::ConnectAuto => {
+                self.disconnect("searching for hardware");
+                self.auto_connect = true;
+                self.last_open_error = None;
+                self.next_scan = Instant::now();
+            }
+            HidCommand::ShowFrame(frame) => self.pending_frame = Some(frame),
+            HidCommand::ReleaseOled => {
+                self.pending_frame = None;
+                self.release_oled();
+            }
+            HidCommand::SetAnalogPolling(enabled) => {
+                if self.polling && !enabled {
+                    self.hub.end_stream();
+                }
+                self.polling = enabled;
+                if let Some(link) = &mut self.link {
+                    link.poll_failures = 0;
+                }
+            }
+            HidCommand::Recalibrate => {
+                if let Some(calibrator) = self.link.as_mut().and_then(|l| l.calibrator.as_mut()) {
+                    calibrator.reset();
+                }
+            }
+            HidCommand::AddSink(sink) => self.hub.add(sink),
+            HidCommand::ApplyActuation {
+                config,
+                allow_experimental,
+            } => match self.apply_actuation(&config, allow_experimental) {
+                Ok(()) => self.info("Actuation settings sent"),
+                Err(error) => self.error(&error),
+            },
+            HidCommand::SetLighting(config) => {
+                self.lighting = Some(config);
+                self.lighting_dirty = true;
+            }
+            HidCommand::ReleaseLighting => {
+                self.lighting = None;
+                self.lighting_dirty = false;
+                if let Some(commands) = self.profile().and_then(|p| p.protocol.lighting())
+                    && let Err(error) =
+                        self.transmit(&commands.encode_release(), PacketOrigin::Control)
+                {
+                    self.lost(&error);
+                }
+            }
+            HidCommand::SendRaw(report) => {
+                if let Err(error) = self.transmit(&report, PacketOrigin::User) {
+                    self.error(&error);
+                }
+            }
+            HidCommand::GetFeature(report_id) => {
+                let result = match &mut self.link {
+                    Some(link) => link.transport.get_feature(report_id),
+                    None => Err(anyhow!("no device connected")),
+                };
+                match result {
+                    Ok(bytes) => {
+                        self.record(false, ReportKind::Feature, PacketOrigin::User, &bytes);
+                    }
+                    Err(error) => self.error(&error),
+                }
+            }
+            HidCommand::SetCapture(filter) => self.capture = filter,
+            HidCommand::Shutdown => {}
+        }
+    }
+
+    // --- connection management -------------------------------------------------------------
+
+    fn scan(&mut self) {
+        let result = match &mut self.api {
+            Some(api) => api.refresh_devices(),
+            None => HidApi::new().map(|api| self.api = Some(api)),
+        };
+        if let Err(error) = result {
+            self.error(&anyhow!(error).context("device enumeration failed"));
+            return;
+        }
+        let interfaces = self.api.as_ref().map(list_interfaces).unwrap_or_default();
+        self.interfaces.clone_from(&interfaces);
+        self.emit(HidEvent::Interfaces(interfaces));
+    }
+
+    fn connect_first_supported(&mut self) {
+        if let Some(interface) = auto_connect_candidate(&self.interfaces).cloned() {
+            self.connect_real(&interface);
+        }
+    }
+
+    fn connect_real(&mut self, interface: &InterfaceInfo) {
+        let result = self
+            .api
+            .as_ref()
+            .context("HID subsystem is not available")
+            .and_then(|api| RealTransport::open(api, interface));
+        match result {
+            Ok(transport) => {
+                self.last_open_error = None;
+                self.establish(Box::new(transport), interface.clone());
+            }
+            Err(error) => {
+                // Automatic retries would otherwise repeat the same message every 2 s.
+                let message = format!("{error:#}");
+                if self.last_open_error.as_ref() != Some(&message) {
+                    self.emit(HidEvent::Error(message.clone()));
+                    self.last_open_error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn connect_mock(&mut self) {
+        let transport = MockTransport::new(self.mock_input.clone());
+        self.establish(Box::new(transport), mock_interface());
+    }
+
+    fn establish(&mut self, transport: Box<dyn Transport>, interface: InterfaceInfo) {
+        let profile = profile_for(interface.pid).filter(|_| interface.is_supported());
+        let calibrator = profile
+            .as_ref()
+            .filter(|profile| profile.capabilities.analog.is_available())
+            .map(|profile| {
+                Calibrator::new(
+                    profile.protocol.actuation_table(),
+                    profile.protocol.default_sensor_span(),
+                    profile.protocol.absent_key_ceiling(),
+                )
+            });
+        self.link = Some(Link {
+            transport,
+            connection: Connection {
+                interface,
+                protocol: profile.as_ref().map(|profile| profile.protocol.name()),
+                capabilities: profile.as_ref().map(|profile| profile.capabilities),
+                firmware: None,
+            },
+            profile,
+            calibrator,
+            poll_failures: 0,
+            sequence: 0,
+        });
+
+        if let Some(query) = self.profile().map(|p| p.protocol.firmware_query()) {
+            let firmware = self
+                .exchange(&query, PacketOrigin::Control)
+                .map(|reply| parse_firmware(&reply));
+            match firmware {
+                Ok(version) => {
+                    if let Some(link) = &mut self.link {
+                        link.connection.firmware = version;
+                    }
+                }
+                Err(error) => log::warn!("firmware query failed: {error:#}"),
+            }
+        }
+        // The query may have revealed that the device is gone.
+        if let Some(link) = &self.link {
+            self.emit(HidEvent::Connected(link.connection.clone()));
+        }
+        self.lighting_dirty = self.lighting.is_some();
+    }
+
+    fn disconnect(&mut self, reason: &str) {
+        self.release_oled();
+        if self.link.take().is_some() {
+            self.hub.end_stream();
+            self.emit(HidEvent::Disconnected {
+                reason: reason.to_owned(),
+            });
+        }
+    }
+
+    // --- features ----------------------------------------------------------------------------
+
+    fn profile(&self) -> Option<&DeviceProfile> {
+        self.link.as_ref()?.profile.as_ref()
+    }
+
+    fn show_frame(&mut self, frame: &FrameBuffer) {
+        let Some(profile) = self
+            .profile()
+            .filter(|p| p.capabilities.oled.is_available())
+        else {
+            return;
+        };
+        for report in profile.protocol.encode_oled(frame) {
+            if let Err(error) = self.transmit(&report, PacketOrigin::Oled) {
+                self.lost(&error);
+                return;
+            }
+        }
+    }
+
+    fn show_lighting(&mut self) {
+        let commands = self.profile().and_then(|p| p.protocol.lighting());
+        if let (Some(commands), Some(config)) = (commands, &self.lighting) {
+            let report = commands.encode(config);
+            if let Err(error) = self.transmit(&report, PacketOrigin::Control) {
+                self.lost(&error);
+            }
+        }
+    }
+
+    fn release_oled(&mut self) {
+        if let Some(report) = self.profile().and_then(|p| p.protocol.release_oled())
+            && let Err(error) = self.transmit(&report, PacketOrigin::Oled)
+        {
+            log::warn!("releasing the display failed: {error:#}");
+        }
+    }
+
+    fn apply_actuation(
+        &mut self,
+        config: &ActuationConfig,
+        allow_experimental: bool,
+    ) -> Result<()> {
+        let profile = self
+            .profile()
+            .context("the connected device has no known actuation command")?;
+        let experimental = profile.capabilities.actuation == Support::Experimental
+            || (config.global.rapid_trigger || config.per_key.values().any(|k| k.rapid_trigger))
+                && profile.capabilities.rapid_trigger == Support::Experimental;
+        // The simulated keyboard has nothing to damage.
+        let is_mock = self
+            .link
+            .as_ref()
+            .is_some_and(|link| link.connection.interface.is_mock);
+        anyhow::ensure!(
+            !experimental || allow_experimental || is_mock,
+            "this command is unverified on {}; allow experimental writes first",
+            profile.name
+        );
+        let (protocol, reads_sensors) = (
+            Arc::clone(&profile.protocol),
+            profile.capabilities.analog.is_available(),
+        );
+        if reads_sensors {
+            // The sensors reveal which layout-specific keys exist.
+            self.ensure_calibrated()?;
+        }
+        let calibrator = self.link.as_ref().and_then(|link| link.calibrator.as_ref());
+        let reports =
+            protocol.encode_actuation(config, &|hid| calibrator.is_some_and(|c| c.has_key(hid)))?;
+        for report in reports {
+            self.transmit(&report, PacketOrigin::Control)?;
+            // The vendor software spaces consecutive feature reports by about 15 ms.
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    /// Samples the sensors until the rest position is known, even while polling is off.
+    fn ensure_calibrated(&mut self) -> Result<()> {
+        loop {
+            let link = self.link.as_ref().context("no device connected")?;
+            let calibrator = link
+                .calibrator
+                .as_ref()
+                .context("cannot detect the keyboard layout: sensors do not answer")?;
+            if calibrator.is_ready() {
+                return Ok(());
+            }
+            // Repeated failures remove the calibrator, which ends the loop.
+            self.poll_sensors();
+        }
+    }
+
+    fn poll_sensors(&mut self) {
+        let Some(protocol) = self.profile().map(|profile| Arc::clone(&profile.protocol)) else {
+            return;
+        };
+        let mut samples = Vec::with_capacity(70);
+        for (group, request) in protocol.sensor_requests().iter().enumerate() {
+            let reply = match self.exchange(request, PacketOrigin::Analog) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.poll_failed(&error);
+                    return;
+                }
+            };
+            match protocol.decode_sensors(group, &reply) {
+                Ok(group_samples) => samples.extend(group_samples),
+                Err(error) => {
+                    self.poll_failed(&error.into());
+                    return;
+                }
+            }
+        }
+        let Some(link) = &mut self.link else { return };
+        link.poll_failures = 0;
+        if let Some(keys) = link.calibrator.as_mut().and_then(|c| c.update(&samples)) {
+            link.sequence += 1;
+            self.hub.publish(&AnalogFrame {
+                sequence: link.sequence,
+                timestamp: Instant::now(),
+                keys,
+            });
+        }
+    }
+
+    fn poll_failed(&mut self, error: &anyhow::Error) {
+        let Some(link) = &mut self.link else { return };
+        link.poll_failures += 1;
+        log::debug!("sensor poll failed: {error:#}");
+        if link.poll_failures >= MAX_POLL_FAILURES {
+            // Dropping the calibrator stops polling until the next connection.
+            link.calibrator = None;
+            self.hub.end_stream();
+            self.emit(HidEvent::Error(format!(
+                "Analog read-out stopped: {error:#}. Use the raw console to inspect the replies."
+            )));
+        }
+    }
+
+    // --- raw I/O -----------------------------------------------------------------------------
+
+    /// Sends a report and records it.
+    fn transmit(&mut self, report: &HidReport, origin: PacketOrigin) -> Result<()> {
+        let link = self.link.as_mut().context("no device connected")?;
+        link.transport.send(report)?;
+        self.record(true, report.kind, origin, &report.bytes);
+        Ok(())
+    }
+
+    /// Sends a request and waits for the next input report.
+    ///
+    /// Gen 1 replies carry no command echo, so stale reports are discarded first.
+    fn exchange(&mut self, request: &HidReport, origin: PacketOrigin) -> Result<Vec<u8>> {
+        self.drain_input();
+        if let Err(error) = self.transmit(request, origin) {
+            self.lost(&error);
+            return Err(error);
+        }
+        let link = self.link.as_mut().context("no device connected")?;
+        let mut buffer = [0u8; 1024];
+        let length = link.transport.read_input(&mut buffer, REPLY_TIMEOUT)?;
+        anyhow::ensure!(length > 0, "the device did not answer");
+        let reply = buffer[..length].to_vec();
+        self.record(false, ReportKind::Input, origin, &reply);
+        Ok(reply)
+    }
+
+    /// Records all input reports that are already waiting.
+    fn drain_input(&mut self) {
+        let mut buffer = [0u8; 1024];
+        // Bounded, so that a chatty collection cannot starve the command queue.
+        for _ in 0..64 {
+            let Some(link) = &mut self.link else { return };
+            match link.transport.read_input(&mut buffer, Duration::ZERO) {
+                Ok(0) => return,
+                Ok(length) => self.record(
+                    false,
+                    ReportKind::Input,
+                    PacketOrigin::Unsolicited,
+                    &buffer[..length],
+                ),
+                Err(error) => {
+                    self.lost(&error);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Handles an I/O error that means the device is gone.
+    fn lost(&mut self, error: &anyhow::Error) {
+        if self.link.take().is_some() {
+            self.hub.end_stream();
+            self.auto_connect = true;
+            self.next_scan = Instant::now() + RECONNECT_INTERVAL;
+            self.emit(HidEvent::Disconnected {
+                reason: format!("{error:#}"),
+            });
+        }
+    }
+
+    fn record(&self, outgoing: bool, kind: ReportKind, origin: PacketOrigin, bytes: &[u8]) {
+        let wanted = match origin {
+            PacketOrigin::Oled => self.capture.oled,
+            PacketOrigin::Analog => self.capture.analog,
+            PacketOrigin::User | PacketOrigin::Control | PacketOrigin::Unsolicited => true,
+        };
+        if wanted {
+            self.emit(HidEvent::Packet(Packet {
+                time: Local::now(),
+                outgoing,
+                kind,
+                origin,
+                bytes: bytes.to_vec(),
+            }));
+        }
+    }
+
+    fn info(&self, message: &str) {
+        self.emit(HidEvent::Info(message.to_owned()));
+    }
+
+    fn error(&self, error: &anyhow::Error) {
+        self.emit(HidEvent::Error(format!("{error:#}")));
+    }
+
+    fn emit(&self, event: HidEvent) {
+        let _ = self.events.try_send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analog::ChannelSink;
+    use crate::hid::mock::MockMode;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn wait_for<T>(worker: &HidWorker, mut pick: impl FnMut(HidEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let event = worker
+                .events()
+                .recv_deadline(deadline)
+                .expect("event did not arrive");
+            if let Some(value) = pick(event) {
+                return value;
+            }
+        }
+    }
+
+    fn mocked() -> (HidWorker, MockInput) {
+        let input = MockInput::default();
+        input.set_mode(MockMode::Manual);
+        (HidWorker::spawn(input.clone(), true), input)
+    }
+
+    #[test]
+    fn mock_reports_its_firmware() {
+        let (worker, _input) = mocked();
+        let connection = wait_for(&worker, |event| match event {
+            HidEvent::Connected(connection) => Some(connection),
+            _ => None,
+        });
+        assert_eq!(connection.firmware.as_deref(), Some("4.9.1"));
+        assert!(connection.interface.is_mock);
+    }
+
+    #[test]
+    fn key_depth_travels_from_mock_to_sink() {
+        let (worker, input) = mocked();
+        let (sink, frames) = ChannelSink::new("test", 1024);
+        worker.send(HidCommand::AddSink(Box::new(sink)));
+        worker.send(HidCommand::SetAnalogPolling(true));
+
+        let at_rest = frames.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(at_rest.keys.len(), 61);
+        assert!(at_rest.keys.iter().all(|key| key.depth == 0.0));
+
+        input.set_depth(0x1A, 0.5);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let frame = frames.recv_deadline(deadline).expect("press not seen");
+            let depth = frame.key(0x1A).unwrap().depth;
+            if depth > 0.0 {
+                assert!((depth - 0.5).abs() < 0.05, "{depth}");
+                assert_eq!(frame.key(0x04).unwrap().depth, 0.0);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn oled_frames_are_captured_only_on_request() {
+        let (worker, _input) = mocked();
+        let mut frame = FrameBuffer::new();
+        frame.set(0, 0, true);
+        worker.send(HidCommand::SetCapture(CaptureFilter {
+            oled: true,
+            analog: false,
+        }));
+        worker.send(HidCommand::ShowFrame(Box::new(frame)));
+        let packet = wait_for(&worker, |event| match event {
+            HidEvent::Packet(packet) if packet.origin == PacketOrigin::Oled => Some(packet),
+            _ => None,
+        });
+        assert_eq!(packet.bytes[..3], [0x00, 0x61, 0x80]);
+    }
+
+    #[test]
+    fn raw_console_round_trip() {
+        let (worker, _input) = mocked();
+        worker.send(HidCommand::SendRaw(HidReport::output(&[0x90])));
+        let reply = wait_for(&worker, |event| match event {
+            HidEvent::Packet(packet) if packet.origin == PacketOrigin::Unsolicited => {
+                Some(packet.bytes)
+            }
+            _ => None,
+        });
+        assert!(reply.starts_with(b"4.9.1"));
+    }
+
+    #[test]
+    fn lighting_is_sent_released_and_restored_after_reconnect() {
+        let (worker, _input) = mocked();
+        let next_control = |command: u8| {
+            wait_for(&worker, |event| match event {
+                HidEvent::Packet(packet) if packet.outgoing && packet.bytes[1] != 0x90 => {
+                    assert_eq!(packet.bytes[1], command);
+                    Some(())
+                }
+                _ => None,
+            });
+        };
+        worker.send(HidCommand::SetLighting(Box::default()));
+        next_control(0x3A);
+        worker.send(HidCommand::ConnectMock);
+        next_control(0x3A);
+        worker.send(HidCommand::ReleaseLighting);
+        next_control(0x3B);
+        // Released colors must not come back.
+        worker.send(HidCommand::ConnectMock);
+        worker.send(HidCommand::SetLighting(Box::default()));
+        next_control(0x3A);
+        assert!(
+            worker
+                .events()
+                .try_iter()
+                .all(|event| { !matches!(event, HidEvent::Packet(packet) if packet.outgoing) })
+        );
+    }
+
+    #[test]
+    fn rapid_trigger_on_gen1_is_reported_as_error() {
+        let (worker, _input) = mocked();
+        let mut config = ActuationConfig::default();
+        config.global.rapid_trigger = true;
+        worker.send(HidCommand::ApplyActuation {
+            config,
+            allow_experimental: true,
+        });
+        let message = wait_for(&worker, |event| match event {
+            HidEvent::Error(message) => Some(message),
+            _ => None,
+        });
+        assert!(message.contains("rapid-trigger"), "{message}");
+    }
+}

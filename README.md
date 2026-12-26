@@ -1,0 +1,219 @@
+# OpenApex
+
+A native, lightweight replacement for SteelSeries GG on Windows, written in Rust with
+[GPUI](https://crates.io/crates/gpui). One process, no web view, no local server, no admin rights, no
+driver.
+
+> Prototype. Not affiliated with or endorsed by SteelSeries.
+
+- **Devices:** lists every SteelSeries HID collection (VID `0x1038`) with PID, path, usage and report sizes.
+- **OLED:** clock, CPU/RAM, text and GIFs on the 128x40 display, with a live preview. Keeps running in
+  the tray after the window is closed.
+- **Analog Monitor:** live travel of every analog key in % and mm.
+- **Actuation:** 0.1–4.0 mm globally or per key, and Rapid Trigger where the command is known.
+- **Lighting:** color of every key, live. The keyboard's own lighting can be restored at any time.
+- **Profiles:** save all settings to a file, load them again, and pick one for every start.
+- **HID Console:** send raw reports and watch the traffic.
+- **Simulated keyboard:** everything above works without hardware.
+
+## Supported keyboards
+
+| PID | Model | OLED | Analog | Actuation | Rapid Trigger | Lighting |
+|---|---|---|---|---|---|---|
+| `0x1610` | Apex Pro (Gen 1) | yes | yes | experimental | – | yes |
+| `0x1614` | Apex Pro TKL (Gen 1) | yes | yes | yes | – | yes |
+| `0x1628` | Apex Pro TKL (2023) | yes | yes | yes | experimental | yes |
+| `0x1640` | Apex Pro (Gen 3) | yes | experimental | experimental | experimental | yes |
+| `0x1642` | Apex Pro TKL (Gen 3) | yes | experimental | yes | yes | yes |
+| `0x1644`, `0x1646` | Apex Pro TKL Wireless (Gen 3) | experimental | – | – | – | yes |
+| `0x1630`, `0x1632`, `0x161E`, `0x1648`, others | | – | – | – | – | – |
+
+*yes* means that the projects listed under [Credits](#credits) document the command for that exact
+model. *Experimental* means that it is derived from a sibling model. OpenApex itself has only been run
+on a `0x1610` with firmware 4.16.6 (detection, firmware query, analog read-out, sending OLED frames and colors).
+**Actuation writes have not been tested on any real keyboard yet.**
+
+Devices without a profile are listed and can be used in the console. OpenApex never sends anything to
+them on its own.
+
+## Build
+
+You need:
+
+1. [Rust](https://rustup.rs). `rust-toolchain.toml` selects the version. The **MSVC** host is required:
+   `rustup set default-host x86_64-pc-windows-msvc`.
+2. [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the
+   workload *Desktop development with C++*, including a Windows 10 or 11 SDK. GPUI needs the SDK; it
+   renders with Direct3D 11.
+
+```powershell
+cargo run --release              # connects to the first supported keyboard
+cargo run --release -- --mock    # simulated keyboard
+cargo test
+```
+
+| Option | Effect |
+|---|---|
+| `--mock` | Start with the simulated keyboard |
+| `--minimized` | Start in the tray, for example from autostart |
+| `--gif <file>` | Play a GIF right away |
+| `--profile <file>` | Start with this profile |
+| `--data-dir <dir>` | Keep settings here instead of in `%APPDATA%\OpenApex` |
+
+Set `RUST_LOG=openapex=debug` for more log output (debug builds only; release builds have no console).
+
+Quit SteelSeries GG before using OpenApex. Otherwise both programs write to the display and read each
+other's replies.
+
+## Profiles
+
+OpenApex saves its settings on exit, and about two seconds after a change so that they survive a
+shutdown of Windows. The next start restores them, unless a startup profile is selected in the
+*Profiles* tab: then that file is loaded every time, and changes only last if you save them to it.
+
+Profiles are JSON files with the extension `.openapex`:
+
+```json
+{
+  "format": "openapex-profile",
+  "version": 1,
+  "lighting": {
+    "enabled": true,
+    "base": "#0000FF",
+    "keys": { "0x1A": "#FF0000" }
+  },
+  "actuation": {
+    "apply": true,
+    "global": { "actuation_mm": 1.8, "rapid_trigger": false, "sensitivity_mm": 0.2 },
+    "keys": { "0x1A": { "actuation_mm": 0.4 } }
+  },
+  "oled": {
+    "send_to_keyboard": true,
+    "source": "gif",
+    "text": "OpenApex",
+    "gif": "C:\\gifs\\cat.gif",
+    "loop": true,
+    "speed": 1.0,
+    "fps_cap": 30,
+    "convert": { "scale": "fit", "mono": "floyd_steinberg", "threshold": 128, "invert": false }
+  }
+}
+```
+
+- A missing section leaves those settings alone; a missing value gets its default. A file with only
+  `lighting` is a color profile.
+- `keys` overrides single keys by HID usage code (`0x1A` is W on a US layout).
+- `lighting.enabled: false` keeps the keyboard's own lighting.
+- `actuation.apply` sends the values to the keyboard. OpenApex only writes `true` if you applied exactly
+  these values. Models with experimental support also need the switch in the *Actuation* tab. That
+  consent is stored on your computer, never in a profile.
+- `source` is `system`, `clock`, `text` or `gif`; `scale` is `fit`, `crop` or `stretch`; `mono` is
+  `threshold` or `floyd_steinberg`. `fps_cap: null` turns the cap off.
+- GIFs are referenced by path, not embedded.
+
+A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` instead of being overwritten.
+
+## Architecture
+
+```text
+ UI thread (GPUI, tray) ──HidCommand──► HID thread ──► keyboard or simulation
+        │        ▲                        ▲   │
+        │        └──HidEvent──────────────│───┤
+        └─OledCommand─► OLED thread ──ShowFrame└─AnalogFrame─► AnalogSink(s)
+```
+
+| Path | Content |
+|---|---|
+| `src/hid/` | Device scan, transports (real, simulated), worker thread |
+| `src/protocol/` | Pure encoders and decoders per firmware family, no I/O |
+| `src/analog/` | Calibration to 0.0–1.0 and distribution to sinks |
+| `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets |
+| `src/profile.rs` | Profile format, session and application settings |
+| `src/ui/` | One file per tab |
+
+### Using the analog data
+
+Implement `AnalogSink` and register it with `HidCommand::AddSink`. This is the place for a later
+controller mapping; the prototype deliberately contains no virtual gamepad.
+
+```rust
+struct Throttle;
+
+impl AnalogSink for Throttle {
+    fn name(&self) -> &str { "throttle" }
+
+    // Runs on the HID thread: do not block. Return false to unregister.
+    fn on_frame(&mut self, frame: &AnalogFrame) -> bool {
+        if let Some(w) = frame.key(0x1A) { // HID usage of W
+            println!("{:.2}", w.depth);    // 0.0 to 1.0
+        }
+        true
+    }
+
+    // Polling stopped or the keyboard is gone: release everything.
+    fn on_stream_end(&mut self) {}
+}
+```
+
+Frames only arrive while polling is enabled with `HidCommand::SetAnalogPolling(true)`.
+
+### Adding a keyboard
+
+Add its PID to `profile_for` in `src/protocol/mod.rs`. If its commands differ, implement
+`KeyboardProtocol` next to the existing families in `src/protocol/families.rs`. Mark everything you
+have not tried on that exact model as `Experimental`; the UI then asks before writing settings.
+
+## Finding out about unknown keyboards
+
+1. Run `cargo run --example probe`, or open the *Devices* tab. Note the PID and the collection with usage
+   page `0xFFC0`, usage `0x0001`: it carries the commands. The report sizes include the report ID byte.
+2. Install [Wireshark](https://www.wireshark.org) with the optional **USBPcap** component and reboot.
+3. Start Wireshark as administrator and capture the `USBPcap` interface that lists the keyboard. **Do
+   not type passwords while capturing: the trace contains all key presses.**
+4. Reconnect the keyboard and find its address with `usb.idVendor == 0x1038`. Then filter with
+   `usb.device_address == <n>`.
+5. Change exactly **one** setting in SteelSeries GG and look for host-to-device transfers:
+   - Feature reports are control transfers: `usbhid.setup.bRequest == 0x09` (SET_REPORT). A `wValue` of
+     `0x03xx` means feature and `0x02xx` means output; `xx` is the report ID.
+   - Output reports may also use an interrupt OUT endpoint: `usb.transfer_type == 0x01`.
+   - Replies are interrupt IN transfers on the same interface.
+6. Repeat with a second value and compare the bytes. Setting one key, then another, reveals the
+   position of the key code.
+7. Replay only commands you understand in the *HID Console*. The first byte is the report ID, `00` on all
+   known boards, which is not part of the captured payload.
+
+### Dangerous commands
+
+The console sends whatever you type. Commands seen in vendor traffic or in the referenced projects that
+touch flash memory, profiles or the firmware include `02`, `03`, `05`, `75`, `88` and `EB`. `02 01 <file>`
+erases a file, possibly the firmware. **Never guess or brute-force opcodes; this can brick the
+keyboard.** The read-only requests behind the preset buttons are safe on the families they are named
+after.
+
+## Known limits
+
+- Travel in mm is an estimate based on the vendor's threshold table. Each key learns its full range once
+  it has been pressed all the way.
+- Gen 1 boards deliver about 50 samples per second, because one sweep takes five USB round trips.
+- Only the 60 % block has analog switches; F-keys, arrows and the numpad are not reported.
+- Colors are static and are not stored on the keyboard; there are no effects.
+- No Rapid Trigger command is publicly known for Gen 1.
+- The keyboard's current settings cannot be read back.
+- A few actuation steps have no trustworthy threshold value. The nearest known step is used and shown.
+
+## Credits
+
+The protocol knowledge comes from these projects:
+[apex-tux](https://github.com/not-jan/apex-tux),
+[apex-analog-mapper](https://github.com/lavindeep/apex-analog-mapper),
+[apex-wasd](https://github.com/Akeksi/apex-wasd),
+[mdapex](https://github.com/Kaan88/mdapex),
+[zunuza/apex-control](https://github.com/zunuza/apex-control),
+[Rikearon/apex-control](https://github.com/Rikearon/apex-control),
+[OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) (lighting commands; no code was copied),
+[websteel](https://github.com/riotw/websteel-pages) and
+[SteelSeries-OpenGG](https://github.com/GUHPY/SteelSeries-OpenGG).
+
+## License
+
+MIT or Apache-2.0, at your option.
