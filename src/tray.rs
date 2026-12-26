@@ -63,22 +63,7 @@ impl Tray {
     }
 }
 
-/// Draws the icon: a key cap with a partially filled depth bar.
+/// The icon embedded in the executable by `build.rs`.
 fn icon() -> Result<Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let edge = x.min(y).min(SIZE - 1 - x).min(SIZE - 1 - y);
-            let in_bar = (10..22).contains(&x) && (7..25).contains(&y);
-            rgba.extend(match (edge, in_bar) {
-                (0..=1, _) => [0, 0, 0, 0],
-                (2..=3, _) => [0x3E, 0xCF, 0x8E, 0xFF],
-                (_, true) if y >= 14 => [0x3E, 0xCF, 0x8E, 0xFF],
-                (_, true) => [0x3A, 0x41, 0x4D, 0xFF],
-                _ => [0x1C, 0x1F, 0x25, 0xFF],
-            });
-        }
-    }
-    Ok(Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)?)
+    Ok(Icon::from_resource(1, None)?)
 }

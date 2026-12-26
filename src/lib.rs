@@ -10,9 +10,12 @@
 //! ```
 
 pub mod analog;
+pub mod effects;
+pub mod gamepad;
 pub mod hid;
 pub mod oled;
 pub mod profile;
 pub mod protocol;
+pub mod system;
 pub mod tray;
 pub mod ui;

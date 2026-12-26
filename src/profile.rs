@@ -4,18 +4,20 @@
 //! corresponding settings alone, which allows profiles that only contain colors, for example.
 //! The README documents the format.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::analog::calibration::Spans;
+use crate::effects::LightingConfig;
+use crate::gamepad::ControllerConfig;
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::OledSource;
 use crate::oled::playback::SPEED_RANGE;
 use crate::protocol::actuation::{ActuationConfig, KeyActuation, MAX_MM, MIN_MM};
-use crate::protocol::keys::actuation_keys;
-use crate::protocol::lighting::LightingConfig;
+use crate::protocol::keys::{Layout, actuation_keys};
 
 /// File extension of profiles, without the dot.
 pub const EXTENSION: &str = "openapex";
@@ -37,6 +39,8 @@ pub struct Profile {
     pub actuation: Option<ActuationSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oled: Option<OledSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<ControllerConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +147,12 @@ impl Profile {
 
     /// Profiles may be edited by hand or come from other people; bring values into range.
     fn sanitize(&mut self) {
+        if let Some(lighting) = &mut self.lighting {
+            lighting.colors.sanitize();
+        }
+        if let Some(controller) = &mut self.controller {
+            controller.sanitize();
+        }
         if let Some(ActuationSection { config, .. }) = &mut self.actuation {
             let known: BTreeSet<u8> = actuation_keys().collect();
             config.per_key.retain(|hid, _| known.contains(hid));
@@ -172,15 +182,77 @@ impl Profile {
     }
 }
 
-/// Application settings that do not belong into a profile.
+/// Color scheme of the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow Windows.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+/// What is known about one keyboard model of the user.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct KeyboardSettings {
+    /// Layout recognized the last time the sensors were read.
+    pub layout: Option<Layout>,
+    #[serde(with = "hid_keys")]
+    pub calibration: Spans,
+}
+
+/// Loads a profile while a program is in the foreground.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    /// File name of the program, such as `game.exe`.
+    pub program: String,
+    pub profile: PathBuf,
+}
+
+/// Application settings that do not belong into a profile.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
+    pub theme: ThemeMode,
+    /// Index into the accent colors of the UI.
+    pub accent: usize,
+    /// Closing the window keeps the application in the tray.
+    pub close_to_tray: bool,
+    /// Shows the pages for device details and raw HID access.
+    pub developer: bool,
+    /// Physical layout chosen by the user; `None` detects it.
+    pub layout: Option<Layout>,
+    /// Windows keyboard layout for the key labels; `None` follows the active one.
+    pub labels: Option<u32>,
+    /// Turn lighting and display dark after this many minutes without input.
+    pub idle_minutes: Option<u32>,
+    pub keyboards: BTreeMap<u16, KeyboardSettings>,
+    pub app_rules: Vec<AppRule>,
     /// Profile to load at startup instead of the last session.
     pub startup_profile: Option<PathBuf>,
     /// PIDs for which the user allowed experimental writes. Deliberately not part of profiles:
     /// a profile from somebody else must not be able to give this consent.
     pub experimental_models: BTreeSet<u16>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            accent: 0,
+            close_to_tray: true,
+            developer: false,
+            layout: None,
+            labels: None,
+            idle_minutes: None,
+            keyboards: BTreeMap::new(),
+            app_rules: Vec::new(),
+            startup_profile: None,
+            experimental_models: BTreeSet::new(),
+        }
+    }
 }
 
 /// Directory with the application's own files.
@@ -192,6 +264,10 @@ pub struct Store {
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// `%APPDATA%\OpenApex`
@@ -361,6 +437,11 @@ mod tests {
                 fps_cap: None,
                 ..Default::default()
             }),
+            controller: Some(ControllerConfig {
+                enabled: true,
+                bindings: ControllerConfig::racing(),
+                ..Default::default()
+            }),
         }
     }
 
@@ -425,6 +506,14 @@ mod tests {
         let settings = AppSettings {
             startup_profile: Some("a.openapex".into()),
             experimental_models: [0x1610].into(),
+            keyboards: BTreeMap::from([(
+                0x1610,
+                KeyboardSettings {
+                    layout: Some(Layout::Iso),
+                    calibration: Spans::from([(0x1A, 2500)]),
+                },
+            )]),
+            ..Default::default()
         };
         // Saving twice covers replacing an existing file.
         for _ in 0..2 {
