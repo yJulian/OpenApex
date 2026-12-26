@@ -135,7 +135,7 @@ async fn main_loop(
 }
 
 async fn open_window(root: Entity<RootView>, cx: &mut AsyncApp) -> Option<WindowHandle<RootView>> {
-    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1180.0), px(800.0)), cx));
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1180.0), px(880.0)), cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(1140.0), px(640.0))),

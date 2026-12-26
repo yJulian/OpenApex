@@ -436,6 +436,8 @@ impl Worker {
             self.next_attempt = Instant::now() + RETRY;
             match (self.connector)() {
                 Ok(device) => {
+                    // A new controller starts in the neutral position.
+                    self.sent = PadState::default();
                     self.device = Some(device);
                     self.set_status(PadStatus::Connected);
                 }
@@ -478,7 +480,12 @@ struct Vigem(vigem_client::Xbox360Wired<vigem_client::Client>);
 #[cfg(windows)]
 impl PadDevice for Vigem {
     fn update(&mut self, state: &PadState) -> Result<()> {
-        self.0.update(&vigem_client::XGamepad {
+        use vigem_client::Error;
+        /// The driver has no USB request to answer yet, mostly right after plugging in.
+        const ERROR_NO_MORE_ITEMS: u32 = 259;
+        const PATIENCE: Duration = Duration::from_secs(3);
+
+        let report = vigem_client::XGamepad {
             buttons: vigem_client::XButtons(state.buttons),
             left_trigger: state.left_trigger,
             right_trigger: state.right_trigger,
@@ -486,8 +493,18 @@ impl PadDevice for Vigem {
             thumb_ly: state.left.1,
             thumb_rx: state.right.0,
             thumb_ry: state.right.1,
-        })?;
-        Ok(())
+        };
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match self.0.update(&report) {
+                Err(Error::TargetNotReady | Error::WinError(ERROR_NO_MORE_ITEMS))
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return Ok(result?),
+            }
+        }
     }
 }
 
@@ -503,7 +520,18 @@ fn connect() -> Result<Box<dyn PadDevice>, PadStatus> {
     let mut target = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
     target.plugin().map_err(fail)?;
     target.wait_ready().map_err(fail)?;
-    Ok(Box::new(Vigem(target)))
+    let mut device = Vigem(target);
+    // Until the first change, the driver reports the drift of the controller it was modelled on.
+    let nudge = PadState {
+        left: (1, 0),
+        ..PadState::default()
+    };
+    for state in [nudge, PadState::default()] {
+        device
+            .update(&state)
+            .map_err(|error| PadStatus::Failed(format!("{error:#}")))?;
+    }
+    Ok(Box::new(device))
 }
 
 #[cfg(not(windows))]

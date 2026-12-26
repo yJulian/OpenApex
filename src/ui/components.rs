@@ -110,7 +110,7 @@ pub fn toggle(
                 .rounded_full()
                 .flex()
                 .when(on, |this| this.justify_end())
-                .bg(if on { theme::accent() } else { theme::muted() })
+                .bg(if on { theme::accent() } else { theme::track() })
                 .child(div().size(px(14.0)).rounded_full().bg(theme::knob())),
         )
         .child(label.into())

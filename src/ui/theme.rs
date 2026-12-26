@@ -68,6 +68,10 @@ pub fn accent_color(index: usize) -> Rgba {
 pub fn on_accent() -> Rgba {
     pick(0x0D1218, 0xFFFFFF)
 }
+/// Switch that is off.
+pub fn track() -> Rgba {
+    pick(0x4B5362, 0xB3BAC6)
+}
 /// Handle of sliders and switches.
 pub fn knob() -> Rgba {
     pick(0xF2F4F7, 0xFFFFFF)
