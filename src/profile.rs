@@ -220,6 +220,8 @@ pub struct AppSettings {
     pub accent: usize,
     /// Closing the window keeps the application in the tray.
     pub close_to_tray: bool,
+    /// The navigation shows only icons.
+    pub sidebar_collapsed: bool,
     /// Shows the pages for device details and raw HID access.
     pub developer: bool,
     /// Physical layout chosen by the user; `None` detects it.
@@ -243,6 +245,7 @@ impl Default for AppSettings {
             theme: ThemeMode::default(),
             accent: 0,
             close_to_tray: true,
+            sidebar_collapsed: false,
             developer: false,
             layout: None,
             labels: None,

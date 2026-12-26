@@ -4,8 +4,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Div, DragMoveEvent, ElementId, EmptyView, MouseButton,
-    Pixels, Point, SharedString, Stateful, Window, canvas, div, prelude::*, px, relative,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Div, DragMoveEvent, ElementId,
+    EmptyView, MouseButton, Pixels, Point, SharedString, Stateful, Window, canvas, div, prelude::*,
+    px, relative,
 };
 
 use super::theme;
@@ -251,4 +252,30 @@ pub fn hint(text: impl Into<SharedString>) -> AnyElement {
         .text_color(theme::muted())
         .child(text.into())
         .into_any_element()
+}
+
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::raised())
+            .text_color(theme::text())
+            .text_xs()
+            .font_family("Segoe UI")
+            .child(self.0.clone())
+    }
+}
+
+/// Text that appears while the pointer rests on an element.
+pub fn tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
 }

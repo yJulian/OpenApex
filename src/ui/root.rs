@@ -10,6 +10,7 @@ use gpui::{
     div, prelude::*, px,
 };
 
+use super::components::tooltip;
 use super::controller_tab::ControllerState;
 use super::keyboard::KeyLabels;
 use super::lighting_tab::LightingState;
@@ -245,6 +246,7 @@ impl RootView {
                 hex,
                 preview: EffectRenderer::default(),
                 preview_time: Instant::now(),
+                preview_still: false,
             },
             controller: ControllerState {
                 gamepad: Some(gamepad),
@@ -313,16 +315,19 @@ impl RootView {
     }
 
     /// Moves everything the background threads produced into the view state.
+    ///
+    /// `window_open` is false for a minimized window, too.
     pub fn pump(&mut self, window_open: bool, cx: &mut Context<Self>) {
         // Sensor polling costs USB bandwidth; only do it while somebody is looking.
         let polling = window_open
             && match self.tab {
                 Tab::Analog | Tab::Actuation | Tab::Controller => true,
-                Tab::Lighting => self.lighting.config.needs_presses(),
+                Tab::Lighting => self.lighting.active && self.lighting.config.needs_depths(),
                 _ => false,
             };
         let polling = polling
             || self.controller.config.enabled
+            || self.calibrated_keys.is_some()
             // One frame is enough to recognize the layout.
             || window_open && self.analog.is_none();
         if polling != self.polling {
@@ -338,7 +343,7 @@ impl RootView {
             .flat_map(|hid| hid.events().try_iter())
             .collect();
         for event in hid_events {
-            changed = true;
+            changed |= self.tab == Tab::Lighting || !matches!(event, HidEvent::Key(_));
             self.handle_hid_event(event, cx);
         }
         let oled_events: Vec<_> = self
@@ -381,7 +386,12 @@ impl RootView {
         lighting
             .preview
             .advance(&lighting.config, elapsed.as_secs_f32());
-        true
+        // Draw the last step of an effect, too.
+        let was_still = std::mem::replace(
+            &mut lighting.preview_still,
+            lighting.preview.is_still(&lighting.config),
+        );
+        !was_still || !lighting.preview_still
     }
 
     /// Follows the state of the system. Returns whether anything visible changed.
@@ -397,6 +407,7 @@ impl RootView {
                 .is_some_and(|m| system::idle_time() >= Duration::from_secs(u64::from(m) * 60));
             if dark != self.dark {
                 self.dark = dark;
+                self.lighting.preview.release_keys();
                 self.send_hid(HidCommand::SetDark(dark));
             }
         }
@@ -486,7 +497,9 @@ impl RootView {
                 self.connection = None;
                 self.analog = None;
                 self.calibrated_keys = None;
+                self.lighting.preview.release_keys();
             }
+            HidEvent::Key(event) => self.lighting.preview.key_event(event),
             HidEvent::Packet(packet) => {
                 if !self.console.paused {
                     if self.console.packets.len() == MAX_PACKETS {
@@ -548,43 +561,59 @@ impl RootView {
         } else {
             Tab::DEVELOPER
         };
+        let collapsed = self.profiles.settings.sidebar_collapsed;
+        let entry = |id: (&'static str, usize), icon: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_3()
+                .h(px(36.0))
+                .px_3()
+                .rounded_md()
+                .cursor_pointer()
+                .child(div().font_family(ICON_FONT).text_size(px(15.0)).child(icon))
+                .when(!collapsed, |this| this.child(label))
+                .when(collapsed, |this| this.tooltip(tooltip(label)))
+        };
+        let inactive = |this: gpui::Stateful<gpui::Div>| {
+            this.text_color(theme::muted())
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+        };
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(170.0))
+            .w(px(if collapsed { 55.0 } else { 170.0 }))
             .gap_1()
             .p_2()
             .bg(theme::chrome())
+            .child(
+                entry(
+                    ("collapse", 0),
+                    "\u{E700}",
+                    if collapsed { "Expand" } else { "Collapse" },
+                )
+                .map(inactive)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.change_settings(
+                        |settings| settings.sidebar_collapsed = !settings.sidebar_collapsed,
+                        cx,
+                    );
+                })),
+            )
             .children(Tab::ALL[..Tab::ALL.len() - hidden].iter().enumerate().map(
                 |(i, &(tab, label, icon))| {
-                    let active = self.tab == tab;
-                    div()
-                        .id(("tab", i))
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(active, |this| this.bg(theme::raised()))
-                        .when(!active, |this| {
-                            this.text_color(theme::muted())
-                                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                        })
-                        .child(
-                            div()
-                                .font_family(ICON_FONT)
-                                .text_size(px(15.0))
-                                .when(active, |this| this.text_color(theme::accent()))
-                                .child(icon),
-                        )
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.tab = tab;
-                            cx.notify();
-                        }))
+                    let entry = entry(("tab", i), icon, label);
+                    if self.tab == tab {
+                        entry.bg(theme::raised()).text_color(theme::accent())
+                    } else {
+                        entry.map(inactive)
+                    }
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab = tab;
+                        cx.notify();
+                    }))
                 },
             ))
     }

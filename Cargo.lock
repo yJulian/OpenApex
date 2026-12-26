@@ -3637,6 +3637,7 @@ dependencies = [
  "hidapi",
  "image",
  "log",
+ "raw-window-handle",
  "resvg",
  "serde",
  "serde_json",

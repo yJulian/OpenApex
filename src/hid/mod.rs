@@ -19,6 +19,7 @@ use chrono::{DateTime, Local};
 use crate::analog::AnalogSink;
 use crate::analog::calibration::Spans;
 use crate::effects::LightingConfig;
+use crate::key_events::KeyEvent;
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
 use crate::protocol::{
@@ -187,6 +188,8 @@ pub enum HidEvent {
         reason: String,
     },
     Packet(Packet),
+    /// A key went down or up. Only sent while a lighting effect uses it.
+    Key(KeyEvent),
     /// Keys measured so far in a guided calibration.
     CalibrationProgress(Vec<u8>),
     Calibrated {

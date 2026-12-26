@@ -1,7 +1,7 @@
 //! Lighting settings and animated effects.
 //!
 //! Two layers are combined: a background [`Effect`] and a [`PressEffect`] that reacts to the
-//! analog keys. [`EffectRenderer`] is pure apart from its clock, which the caller advances. The
+//! keys. [`EffectRenderer`] is pure apart from its clock, which the caller advances. The
 //! HID thread uses one instance for the keyboard and the UI another one for its preview.
 
 use std::collections::BTreeMap;
@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 use crate::analog::KeyDepth;
+use crate::key_events::KeyEvent;
 use crate::protocol::keys::{Layout, full_keys};
 use crate::protocol::lighting::Color;
 
@@ -164,9 +165,19 @@ impl LightingConfig {
         self.effect.kind != Effect::Static || self.needs_presses()
     }
 
-    /// Whether the analog keys have to be read.
+    /// Whether anything reacts to the keys.
     pub fn needs_presses(&self) -> bool {
         self.press.kind != PressEffect::None
+    }
+
+    /// Whether the travel of the analog keys has to be read, which costs USB bandwidth.
+    pub fn needs_depths(&self) -> bool {
+        self.press.kind == PressEffect::Depth
+    }
+
+    /// Whether it is enough to know which keys are pressed.
+    pub fn needs_key_events(&self) -> bool {
+        self.needs_presses() && !self.needs_depths()
     }
 
     /// Brings values from files into range.
@@ -233,6 +244,35 @@ fn noise(seed: i32, time: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Derives key events from sensor data.
+pub struct PressDetector([bool; 256]);
+
+impl Default for PressDetector {
+    fn default() -> Self {
+        Self([false; 256])
+    }
+}
+
+impl PressDetector {
+    /// Returns the keys that went down or up.
+    pub fn update(&mut self, keys: &[KeyDepth]) -> Vec<KeyEvent> {
+        let mut events = Vec::new();
+        for key in keys {
+            let held = &mut self.0[usize::from(key.hid)];
+            // Two thresholds, so that a key in between does not flicker.
+            let pressed = key.depth >= if *held { RELEASE_DEPTH } else { PRESS_DEPTH };
+            if pressed != *held {
+                *held = pressed;
+                events.push(KeyEvent {
+                    hid: key.hid,
+                    pressed,
+                });
+            }
+        }
+        events
+    }
+}
+
 struct Ripple {
     origin: (f32, f32),
     age: f32,
@@ -266,32 +306,50 @@ impl Default for EffectRenderer {
 }
 
 impl EffectRenderer {
-    /// Feeds the current depth of the analog keys.
+    /// Feeds the current depth of the analog keys. Only [`PressEffect::Depth`] uses it.
     pub fn set_depths(&mut self, keys: &[KeyDepth]) {
         for key in keys {
-            let i = usize::from(key.hid);
-            self.depth[i] = key.depth;
-            if self.held[i] {
-                self.held[i] = key.depth > RELEASE_DEPTH;
-            } else if key.depth >= PRESS_DEPTH {
-                self.held[i] = true;
-                self.heat[i] = (self.heat[i] + 0.12).min(1.0);
-                if self.ripples.len() == MAX_RIPPLES {
-                    self.ripples.remove(0);
-                }
-                self.ripples.push(Ripple {
-                    origin: POSITIONS[i],
-                    age: 0.0,
-                    hue: self.press_time * 0.37,
-                });
-            }
+            self.depth[usize::from(key.hid)] = key.depth;
         }
+    }
+
+    /// Feeds a key that went down or up, for all other press effects.
+    pub fn key_event(&mut self, event: KeyEvent) {
+        let i = usize::from(event.hid);
+        let was_held = std::mem::replace(&mut self.held[i], event.pressed);
+        if !event.pressed || was_held {
+            return;
+        }
+        self.glow[i] = 1.0;
+        self.heat[i] = (self.heat[i] + 0.12).min(1.0);
+        if self.ripples.len() == MAX_RIPPLES {
+            self.ripples.remove(0);
+        }
+        self.ripples.push(Ripple {
+            origin: POSITIONS[i],
+            age: 0.0,
+            hue: self.press_time * 0.37,
+        });
     }
 
     /// All keys are up; called when no more depths will arrive.
     pub fn release_keys(&mut self) {
         self.depth = [0.0; 256];
         self.held = [false; 256];
+    }
+
+    /// Whether the picture stays the same until the next key event.
+    pub fn is_still(&self, config: &LightingConfig) -> bool {
+        let active = |values: &[f32; 256]| values.iter().any(|&value| value > 0.0);
+        config.effect.kind == Effect::Static
+            && match config.press.kind {
+                PressEffect::None => true,
+                PressEffect::Fade => !active(&self.glow),
+                PressEffect::Ripple => self.ripples.is_empty(),
+                PressEffect::Heatmap => !active(&self.heat),
+                // New depths are drawn when they arrive.
+                PressEffect::Depth => !active(&self.depth),
+            }
     }
 
     /// Advances the animation.
@@ -455,6 +513,10 @@ mod tests {
 
     fn press(renderer: &mut EffectRenderer, hid: u8, depth: f32) {
         renderer.set_depths(&[KeyDepth { hid, raw: 0, depth }]);
+        renderer.key_event(KeyEvent {
+            hid,
+            pressed: depth > 0.0,
+        });
     }
 
     #[test]
@@ -524,7 +586,7 @@ mod tests {
             seen |= renderer.color(&config, P) != config.base;
         }
         assert!(seen);
-        assert!(renderer.ripples.is_empty());
+        assert!(renderer.is_still(&config));
     }
 
     #[test]

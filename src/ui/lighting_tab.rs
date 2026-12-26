@@ -59,6 +59,7 @@ pub struct LightingState {
     /// Runs the same effects as the keyboard, for the picture on the screen.
     pub preview: EffectRenderer,
     pub preview_time: Instant,
+    pub preview_still: bool,
 }
 
 fn rgba(color: Color) -> Rgba {
@@ -102,6 +103,7 @@ impl RootView {
     fn edit_lighting(&mut self, change: impl FnOnce(&mut LightingConfig), cx: &mut Context<Self>) {
         change(&mut self.lighting.config);
         self.lighting.active = true;
+        self.lighting.preview.release_keys();
         self.send_hid(HidCommand::SetLighting(Box::new(
             self.lighting.config.clone(),
         )));
@@ -326,9 +328,11 @@ impl RootView {
                         }),
                     ))
                 })
-                .child(hint(
-                    "Reacts to the keys with analog switches, not to F keys, arrows or the numpad.",
-                ))
+                .when(press.kind == PressEffect::Depth, |this| {
+                    this.child(hint(
+                        "Reads the sensors all the time, and works only for keys with analog switches. The other effects do without.",
+                    ))
+                })
             })
             .child(labelled_slider(
                 "Brightness",

@@ -18,10 +18,12 @@ use super::{
 };
 use crate::analog::calibration::{Calibrator, Spans};
 use crate::analog::{AnalogFrame, AnalogHub};
-use crate::effects::{EffectRenderer, LightingConfig};
+use crate::effects::{EffectRenderer, LightingConfig, PressDetector};
+use crate::key_events::{KeyEvent, KeyListener};
 use crate::oled::framebuffer::FrameBuffer;
 use crate::protocol::actuation::ActuationConfig;
 use crate::protocol::analog::parse_firmware;
+use crate::protocol::keys::Layout;
 use crate::protocol::lighting::Color;
 use crate::protocol::{DeviceProfile, HidReport, ReportKind, Support, profile_for};
 
@@ -122,6 +124,11 @@ struct Worker {
     next_lighting: Instant,
     effects: EffectRenderer,
     effects_time: Instant,
+    /// Key events from Windows, while an effect on a real keyboard needs them.
+    keys: Option<KeyListener>,
+    /// The listener could not be started; the sensors are used instead.
+    keys_failed: bool,
+    detector: PressDetector,
     calibrations: BTreeMap<u16, Spans>,
     /// Display and lighting are dark because nobody is at the computer.
     dark: bool,
@@ -150,6 +157,9 @@ impl Worker {
             next_lighting: Instant::now(),
             effects: EffectRenderer::default(),
             effects_time: Instant::now(),
+            keys: None,
+            keys_failed: false,
+            detector: PressDetector::default(),
             calibrations: BTreeMap::new(),
             dark: false,
             oled_active: false,
@@ -224,6 +234,7 @@ impl Worker {
         if let Some(frame) = self.pending_frame.take() {
             self.show_frame(&frame);
         }
+        self.follow_keys();
         let animated = !self.dark && self.lighting.as_ref().is_some_and(|c| c.is_animated());
         if (self.lighting_dirty || animated) && Instant::now() >= self.next_lighting {
             self.next_lighting = Instant::now() + LIGHTING_INTERVAL;
@@ -241,15 +252,80 @@ impl Worker {
     }
 
     fn is_polling(&self) -> bool {
-        (self.polling || self.effects_need_presses())
+        (self.polling || self.effects_need_sensors())
             && self
                 .link
                 .as_ref()
                 .is_some_and(|link| link.calibrator.is_some())
     }
 
-    fn effects_need_presses(&self) -> bool {
-        !self.dark && self.lighting.as_ref().is_some_and(|c| c.needs_presses())
+    fn effects_need_key_events(&self) -> bool {
+        !self.dark && self.lighting.as_ref().is_some_and(|c| c.needs_key_events())
+    }
+
+    /// Sensors are read for effects only if there is no cheaper way.
+    fn effects_need_sensors(&self) -> bool {
+        !self.dark && self.lighting.as_ref().is_some_and(|c| c.needs_depths())
+            || self.effects_need_key_events() && self.keys.is_none()
+    }
+
+    /// Starts or stops the key listener and passes its events on.
+    fn follow_keys(&mut self) {
+        // The simulated keyboard is not known to Windows.
+        let is_real = self
+            .link
+            .as_ref()
+            .is_some_and(|link| !link.connection.interface.is_mock);
+        if !is_real || !self.effects_need_key_events() {
+            if self.keys.take().is_some() {
+                self.release_keys();
+            }
+            return;
+        }
+        if self.keys.is_none() && !self.keys_failed {
+            match KeyListener::spawn() {
+                Ok(keys) => {
+                    self.keys = Some(keys);
+                    // Reveals the layout, which decides about one ambiguous key.
+                    if let Err(error) = self.ensure_calibrated() {
+                        log::debug!("layout unknown: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    log::warn!("{error:#}; using the sensors instead");
+                    self.keys_failed = true;
+                }
+            }
+        }
+        let events: Vec<_> = self
+            .keys
+            .iter()
+            .flat_map(|keys| keys.events().try_iter())
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        let is_ansi = self
+            .link
+            .as_ref()
+            .and_then(|link| link.calibrator.as_ref())
+            .is_some_and(|c| c.is_ready() && Layout::detect(|hid| c.has_key(hid)) == Layout::Ansi);
+        for mut event in events {
+            if is_ansi && event.hid == 0x32 {
+                event.hid = 0x31;
+            }
+            self.key_event(event);
+        }
+    }
+
+    fn key_event(&mut self, event: KeyEvent) {
+        self.effects.key_event(event);
+        self.emit(HidEvent::Key(event));
+    }
+
+    fn release_keys(&mut self) {
+        self.effects.release_keys();
+        self.detector = PressDetector::default();
     }
 
     fn calibrator(&mut self) -> Option<&mut Calibrator> {
@@ -299,7 +375,7 @@ impl Worker {
                 self.dark = dark;
                 self.lighting_dirty = self.lighting.is_some();
                 if dark {
-                    self.effects.release_keys();
+                    self.release_keys();
                     self.pending_frame = self.oled_active.then(Box::default);
                 }
             }
@@ -366,7 +442,7 @@ impl Worker {
             },
             HidCommand::SetLighting(config) => {
                 if !config.needs_presses() {
-                    self.effects.release_keys();
+                    self.release_keys();
                 }
                 self.lighting = Some(config);
                 self.lighting_dirty = true;
@@ -374,7 +450,7 @@ impl Worker {
             HidCommand::ReleaseLighting => {
                 self.lighting = None;
                 self.lighting_dirty = false;
-                self.effects.release_keys();
+                self.release_keys();
                 if let Some(link) = &mut self.link {
                     link.shown_lighting = None;
                 }
@@ -484,7 +560,7 @@ impl Worker {
             measured: 0,
         });
         self.oled_active = false;
-        self.effects.release_keys();
+        self.release_keys();
         self.apply_calibration();
 
         if let Some(query) = self.profile().map(|p| p.protocol.firmware_query()) {
@@ -665,21 +741,29 @@ impl Worker {
         link.poll_failures = 0;
         if let Some(keys) = link.calibrator.as_mut().and_then(|c| c.update(&samples)) {
             link.sequence += 1;
+            let sequence = link.sequence;
             self.effects.set_depths(&keys);
+            if self.effects_need_key_events() && self.keys.is_none() {
+                for event in self.detector.update(&keys) {
+                    self.key_event(event);
+                }
+            }
             if self.polling {
                 self.hub.publish(&AnalogFrame {
-                    sequence: link.sequence,
+                    sequence,
                     timestamp: Instant::now(),
                     keys,
                 });
             }
         }
-        let measured = link
-            .calibrator
+        let measured = self
+            .link
             .as_ref()
+            .and_then(|link| link.calibrator.as_ref())
             .filter(|calibrator| calibrator.is_calibrating())
             .map(Calibrator::measured);
         if let Some(measured) = measured
+            && let Some(link) = &mut self.link
             && measured.len() != link.measured
         {
             link.measured = measured.len();
@@ -954,6 +1038,31 @@ mod tests {
         let position = 3 + 4 * (0x1A - 0x04);
         assert_eq!(frame[position], 0x1A);
         assert!(frame[position + 1] > 1);
+    }
+
+    #[test]
+    fn simulated_presses_become_key_events() {
+        use crate::effects::PressEffect;
+
+        let (worker, input) = mocked();
+        let mut config = LightingConfig::default();
+        config.press.kind = PressEffect::Ripple;
+        worker.send(HidCommand::SetLighting(Box::new(config)));
+        // The first frame means that the rest position is known.
+        let (sink, frames) = ChannelSink::new("test", 1024);
+        worker.send(HidCommand::AddSink(Box::new(sink)));
+        worker.send(HidCommand::SetAnalogPolling(true));
+        frames.recv_timeout(TIMEOUT).unwrap();
+        let next_key = || {
+            wait_for(&worker, |event| match event {
+                HidEvent::Key(event) => Some(event),
+                _ => None,
+            })
+        };
+        for (depth, pressed) in [(1.0, true), (0.0, false)] {
+            input.set_depth(0x1A, depth);
+            assert_eq!(next_key(), KeyEvent { hid: 0x1A, pressed });
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod analog;
 pub mod effects;
 pub mod gamepad;
 pub mod hid;
+pub mod key_events;
 pub mod oled;
 pub mod profile;
 pub mod protocol;

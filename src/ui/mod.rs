@@ -29,13 +29,13 @@ use gpui::{
     WindowHandle, WindowOptions, px, size,
 };
 
-use crate::system::{Instance, Request};
+use crate::system::{self, Instance, Request};
 use crate::tray::{Tray, TrayAction};
 use root::RootView;
 
 /// UI refresh period while the window is open.
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
-/// Period while only the tray icon is visible.
+/// Period while only the tray icon or the taskbar button is visible.
 const BACKGROUND_TICK: Duration = Duration::from_millis(100);
 
 /// Command-line options.
@@ -94,8 +94,14 @@ async fn main_loop(
             }
         }
 
+        // Nobody sees a minimized window, so it needs no fresh data.
+        let minimized = window.is_some_and(|handle| {
+            handle
+                .update(cx, |_, window, _| system::is_minimized(window))
+                .unwrap_or(false)
+        });
         let mut quit = false;
-        let is_open = cx.update(|cx| {
+        let is_visible = cx.update(|cx| {
             if Instant::now() >= next_request_check {
                 next_request_check = Instant::now() + BACKGROUND_TICK;
                 match instance.poll() {
@@ -120,12 +126,13 @@ async fn main_loop(
             if quit {
                 root.update(cx, |root, cx| root.shutdown(cx));
                 cx.quit();
-                return is_open;
+                return false;
             }
-            root.update(cx, |root, cx| root.pump(is_open, cx));
-            is_open
+            let is_visible = is_open && !minimized;
+            root.update(cx, |root, cx| root.pump(is_visible, cx));
+            is_visible
         });
-        let tick = if is_open {
+        let tick = if is_visible {
             ACTIVE_TICK
         } else {
             BACKGROUND_TICK
@@ -266,9 +273,18 @@ mod tests {
             cx.simulate_click(point(px(x), px(y)), Modifiers::default());
             cx.run_until_parked();
         };
-        // Second entry of the navigation.
-        click(cx, 80.0, titlebar::HEIGHT + 8.0 + 36.0 + 4.0 + 18.0);
-        assert!(root.read_with(cx, |root, _| root.tab == Tab::Actuation));
+        // The first button of the navigation collapses it. The pages follow.
+        let entry = |i: f32| titlebar::HEIGHT + 8.0 + i * 40.0 + 18.0;
+        for collapsed in [true, false] {
+            click(cx, 24.0, entry(0.0));
+            assert!(root.read_with(cx, |root, _| {
+                root.profiles.settings.sidebar_collapsed == collapsed
+            }));
+            for (i, tab) in [(3.0, Tab::Analog), (2.0, Tab::Actuation)] {
+                click(cx, 24.0, entry(i));
+                assert!(root.read_with(cx, |root, _| root.tab == tab));
+            }
+        }
 
         root.update(cx, |root, cx| {
             root.tab = Tab::Lighting;

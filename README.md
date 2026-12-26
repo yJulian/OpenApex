@@ -169,6 +169,7 @@ A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` ins
 | `src/analog/` | Calibration to 0.0–1.0 and distribution to sinks |
 | `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets |
 | `src/effects.rs` | Lighting effects, shared by the keyboard and the preview |
+| `src/key_events.rs` | Key presses from Windows for the press effects |
 | `src/gamepad.rs` | Mapping of keys to the virtual controller |
 | `src/system.rs` | Windows integration: single instance, autostart, idle time, layouts |
 | `src/profile.rs` | Profile format, session and application settings |
@@ -198,7 +199,10 @@ impl AnalogSink for Throttle {
 }
 ```
 
-Frames only arrive while polling is enabled with `HidCommand::SetAnalogPolling(true)`.
+Frames only arrive while polling is enabled with `HidCommand::SetAnalogPolling(true)`. The application
+reads the sensors only when something needs them: the virtual controller, the *Key depth* effect, a running
+calibration, or a visible page that shows key travel. All other press effects use the key events that Windows
+delivers anyway (Raw Input, `src/key_events.rs`) and therefore work for every key.
 
 ### Adding a keyboard
 

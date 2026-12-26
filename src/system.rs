@@ -112,6 +112,7 @@ mod imp {
     use std::time::Duration;
 
     use anyhow::{Result, ensure};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
     };
@@ -127,7 +128,7 @@ mod imp {
         GetKeyboardLayout, GetKeyboardLayoutList, GetLastInputInfo, LASTINPUTINFO,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId,
+        ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
     };
 
     use super::{InstalledLayout, RUN_KEY, RUN_VALUE};
@@ -187,6 +188,17 @@ mod imp {
             GetTickCount().wrapping_sub(info.dwTime)
         };
         Duration::from_millis(u64::from(elapsed))
+    }
+
+    /// Whether the user minimized one of our windows.
+    pub fn is_minimized(window: &impl HasWindowHandle) -> bool {
+        match window.window_handle().map(|handle| handle.as_raw()) {
+            // SAFETY: the handle is valid as long as `window` is borrowed.
+            Ok(RawWindowHandle::Win32(handle)) => unsafe {
+                IsIconic(handle.hwnd.get() as *mut core::ffi::c_void) != 0
+            },
+            _ => false,
+        }
     }
 
     /// File name of the program that owns the foreground window.
@@ -332,6 +344,9 @@ mod imp {
     pub fn idle_time() -> Duration {
         Duration::ZERO
     }
+    pub fn is_minimized(_: &impl raw_window_handle::HasWindowHandle) -> bool {
+        false
+    }
     pub fn foreground_program() -> Option<String> {
         None
     }
@@ -351,7 +366,8 @@ mod imp {
 
 use imp::{Lock, allow_foreground};
 pub use imp::{
-    active_layout, autostart, foreground_program, idle_time, installed_layouts, set_autostart,
+    active_layout, autostart, foreground_program, idle_time, installed_layouts, is_minimized,
+    set_autostart,
 };
 
 #[cfg(test)]
