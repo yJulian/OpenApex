@@ -368,13 +368,36 @@ fn hash(a: i32, b: i32) -> f32 {
     ((x ^ (x >> 16)) & 0xFFFF) as f32 / 65536.0
 }
 
-/// [`hash`] interpolated over time.
+/// Eases a value in `0.0..=1.0` in and out.
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// [`hash`] interpolated over time. Every seed has its own offset and pace; otherwise all keys
+/// would change direction at the same moment.
 fn noise(seed: i32, time: f32) -> f32 {
+    let time = time * (0.75 + 0.5 * hash(seed, -1_000_001)) + 100.0 * hash(seed, -1_000_002);
     let step = time.floor();
-    let t = time - step;
-    let t = t * t * (3.0 - 2.0 * t);
+    let t = smooth(time - step);
     let (a, b) = (hash(seed, step as i32), hash(seed, step as i32 + 1));
     a + (b - a) * t
+}
+
+/// Soft patches a few keys wide that slowly change, in `0.0..1.0`.
+fn noise_map(x: f32, y: f32, time: f32) -> f32 {
+    const PATCH: f32 = 3.5;
+    let (x, y) = (x / PATCH, y / PATCH);
+    let (column, row) = (x.floor(), y.floor());
+    let (across, down) = (smooth(x - column), smooth(y - row));
+    // Far away from the seeds of the keys.
+    let corner = |dx: i32, dy: i32| {
+        let seed = 10_000 + (column as i32 + dx) * 100 + row as i32 + dy;
+        noise(seed, time)
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let top = lerp(corner(0, 0), corner(1, 0), across);
+    let bottom = lerp(corner(0, 1), corner(1, 1), across);
+    lerp(top, bottom, down)
 }
 
 /// Derives key events from sensor data.
@@ -606,9 +629,13 @@ impl EffectRenderer {
                 dim(or_dark(own), 0.04 + 0.96 * level * level)
             }
             Effect::Starlight => {
+                // Patches of the sky glow a little and have more stars than others.
+                let sky = noise_map(x, y, time * 0.35);
+                let threshold = 0.62 + (0.5 - sky) * 0.5;
                 let twinkle = noise(seed, time * 0.9);
-                let level = ((twinkle - 0.62) / 0.38).clamp(0.0, 1.0);
-                dim(or_dark(own), 0.05 + 0.95 * level)
+                let level = ((twinkle - threshold) / (1.0 - threshold)).clamp(0.0, 1.0);
+                let glow = 0.02 + 0.1 * sky;
+                dim(or_dark(own), glow + (1.0 - glow) * smooth(level))
             }
             Effect::Music => {
                 let place = if config.effect.reverse {
@@ -749,6 +776,26 @@ mod tests {
             assert_ne!(before, picture(&renderer), "{name}");
             assert!(lit, "{name}");
         }
+    }
+
+    #[test]
+    fn noise_does_not_turn_for_all_keys_at_once() {
+        const STEP: f32 = 0.05;
+        let keys = 0x04..=0x65;
+        let rises = |seed, frame: i32| {
+            let time = frame as f32 * STEP;
+            noise(seed, time + STEP) > noise(seed, time)
+        };
+        let mut total = 0;
+        for frame in 0..400 {
+            let turns = keys
+                .clone()
+                .filter(|&seed| rises(seed, frame) != rises(seed, frame + 1))
+                .count();
+            assert!(turns < keys.clone().count() / 5, "{turns} in frame {frame}");
+            total += turns;
+        }
+        assert!(total > 0);
     }
 
     #[test]
