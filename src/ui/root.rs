@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
@@ -30,6 +31,7 @@ use crate::hotkeys::{Hotkey, Hotkeys};
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::{GifInfo, OledCommand, OledEngine, OledEvent, OledSource};
 use crate::oled::framebuffer::FrameBuffer;
+use crate::oled::wear::{Panel, WearSummary};
 use crate::profile::ThemeMode;
 use crate::protocol::ReportKind;
 use crate::protocol::actuation::ActuationConfig;
@@ -124,6 +126,7 @@ pub struct OledState {
     pub gif_path: Option<PathBuf>,
     pub position: usize,
     pub frame: FrameBuffer,
+    pub wear: Arc<WearSummary>,
 }
 
 /// State of the raw console.
@@ -262,6 +265,7 @@ impl RootView {
                 gif_path: None,
                 position: 0,
                 frame: FrameBuffer::new(),
+                wear: Arc::default(),
             },
             oled_text,
             actuation: ActuationConfig::default(),
@@ -308,6 +312,9 @@ impl RootView {
             _subscriptions: subscriptions,
         };
         this.restore_settings(options.profile.clone(), cx);
+        this.send_oled(OledCommand::SetProtection(
+            this.profiles.settings.oled_protection,
+        ));
         this.refresh_labels();
         this.send_calibrations();
         this.sync_services();
@@ -408,7 +415,8 @@ impl RootView {
             .collect();
         for event in oled_events {
             // The preview is only visible on one tab.
-            changed |= self.tab == Tab::Oled || !matches!(event, OledEvent::Frame(_));
+            changed |=
+                self.tab == Tab::Oled || !matches!(event, OledEvent::Frame(_) | OledEvent::Wear(_));
             self.handle_oled_event(event);
         }
         // A connection in between would mix up two keyboards.
@@ -576,6 +584,7 @@ impl RootView {
                 self.dark = dark;
                 self.lighting.preview.release_keys();
                 self.send_hid(HidCommand::SetDark(dark));
+                self.send_oled(OledCommand::SetDark(dark));
             }
         }
         if !due {
@@ -651,7 +660,17 @@ impl RootView {
                     "Connected to {}",
                     connection.interface.display_name()
                 ));
+                let has_display = connection
+                    .capabilities
+                    .is_some_and(|capabilities| capabilities.oled.is_available());
                 self.connection = Some(connection);
+                self.send_oled(OledCommand::SetPanel(has_display.then(|| {
+                    Panel {
+                        storage: self
+                            .real_pid()
+                            .map(|pid| (self.profiles.store().clone(), pid)),
+                    }
+                })));
                 self.analog = None;
                 self.load_broken_leds();
                 self.send_applied_actuation();
@@ -663,6 +682,7 @@ impl RootView {
             HidEvent::Disconnected { reason } => {
                 self.show_info(format!("Disconnected: {reason}"));
                 self.connection = None;
+                self.send_oled(OledCommand::SetPanel(None));
                 self.analog = None;
                 self.calibrated_keys = None;
                 self.typing.stop();
@@ -704,6 +724,7 @@ impl RootView {
     fn handle_oled_event(&mut self, event: OledEvent) {
         match event {
             OledEvent::Frame(frame) => self.oled.frame = *frame,
+            OledEvent::Wear(wear) => self.oled.wear = wear,
             OledEvent::GifLoaded { info, shown } => {
                 self.oled.gif_path = self.oled.loading.take().or(self.oled.gif_path.take());
                 if shown {

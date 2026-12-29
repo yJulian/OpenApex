@@ -5,6 +5,7 @@
 //! application only lives in the tray.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use super::convert::ConvertOptions;
 use super::framebuffer::FrameBuffer;
 use super::gif::{ConvertedClip, GifClip};
 use super::playback::Playback;
+use super::wear::{Panel, Placement, Protection, WearSummary};
 use super::widgets::{self, StatsSampler, SystemStats};
 use crate::hid::HidCommand;
 
@@ -67,6 +69,12 @@ pub enum OledCommand {
     Notify(String),
     /// Picture of another program, or `None` to return to the own content.
     SetRemote(Option<Box<FrameBuffer>>),
+    /// The display that is connected. Its wear is recorded.
+    SetPanel(Option<Panel>),
+    /// The keyboard keeps the display dark, whatever it is sent.
+    SetDark(bool),
+    /// Whether the picture moves against burn-in.
+    SetProtection(bool),
     #[doc(hidden)]
     GifDecoded(u64, Result<GifClip>),
     Shutdown,
@@ -91,6 +99,8 @@ pub enum OledEvent {
         shown: bool,
     },
     GifFailed(String),
+    /// How worn the display is; about once a minute.
+    Wear(Arc<WearSummary>),
     /// Playback position; sent whenever the visible frame or the play state changes.
     Position {
         index: usize,
@@ -165,6 +175,7 @@ struct Engine {
     streaming: bool,
     notice: Option<(FrameBuffer, Instant)>,
     remote: Option<Box<FrameBuffer>>,
+    protection: Protection,
     sampler: StatsSampler,
     stats: SystemStats,
     shown: Option<FrameBuffer>,
@@ -197,6 +208,7 @@ impl Engine {
             streaming: true,
             notice: None,
             remote: None,
+            protection: Protection::default(),
             sampler: StatsSampler::default(),
             stats: SystemStats::default(),
             shown: None,
@@ -211,13 +223,14 @@ impl Engine {
         let mut wait = Duration::ZERO;
         loop {
             match commands.recv_timeout(wait) {
-                Ok(OledCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(OledCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(command) => self.handle(command),
                 Err(RecvTimeoutError::Timeout) => {}
             }
             // Handle bursts (slider drags) before rendering again.
             while let Ok(command) = commands.try_recv() {
                 if matches!(command, OledCommand::Shutdown) {
+                    self.protection.save();
                     return;
                 }
                 self.handle(command);
@@ -226,11 +239,26 @@ impl Engine {
             wait = self.tick(now, now - last_tick);
             last_tick = now;
         }
+        self.protection.save();
     }
 
     fn handle(&mut self, command: OledCommand) {
         // Force a redraw; almost every command changes the picture.
         self.last_widget = None;
+        let other_content = match &command {
+            OledCommand::SetSource(_)
+            | OledCommand::SetText(_)
+            | OledCommand::SetClockSeconds(_)
+            | OledCommand::SetProtection(_)
+            | OledCommand::SetConvert(_)
+            | OledCommand::ClearGif => true,
+            OledCommand::GifDecoded(id, _) => *id == self.load_id,
+            OledCommand::SetRemote(frame) => frame.is_some() != self.remote.is_some(),
+            _ => false,
+        };
+        if other_content {
+            self.protection.content_changed();
+        }
         match command {
             OledCommand::SetSource(source) => self.source = source,
             OledCommand::SetText(text) => self.text = text,
@@ -314,22 +342,34 @@ impl Engine {
             }
             OledCommand::SetStreaming(streaming) => {
                 self.streaming = streaming;
+                if !streaming {
+                    self.protection.hide();
+                }
                 self.last_sent = None;
             }
             OledCommand::Notify(text) => {
                 self.notice = Some((widgets::render_text(&text), Instant::now() + NOTICE_TIME));
             }
             OledCommand::SetRemote(frame) => self.remote = frame,
+            OledCommand::SetPanel(panel) => {
+                self.protection.set_panel(panel);
+                self.emit(OledEvent::Wear(self.protection.summary()));
+            }
+            OledCommand::SetDark(dark) => self.protection.set_dark(dark),
+            OledCommand::SetProtection(enabled) => self.protection.set_enabled(enabled),
             OledCommand::Shutdown => {}
         }
     }
 
     /// Renders whatever is due and returns how long to sleep.
     fn tick(&mut self, now: Instant, delta: Duration) -> Duration {
+        if let Some(summary) = self.protection.advance(delta) {
+            self.emit(OledEvent::Wear(summary));
+        }
         if let Some((frame, end)) = &self.notice {
             if now < *end {
                 let (frame, left) = (frame.clone(), *end - now);
-                self.present(frame, now);
+                self.present(frame, Placement::Fixed, now);
                 return left.min(KEEP_ALIVE);
             }
             self.notice = None;
@@ -337,13 +377,17 @@ impl Engine {
         }
         if let Some(frame) = &self.remote {
             let frame = (**frame).clone();
-            self.present(frame, now);
+            self.present(frame, Placement::Inside, now);
             return KEEP_ALIVE;
         }
         let since_sent = self.last_sent.map(|at| now.duration_since(at));
         if self.source == OledSource::Gif {
             let Some((clip, playback)) = &mut self.clip else {
-                self.present(widgets::render_text("No GIF loaded"), now);
+                self.present(
+                    widgets::render_text("No GIF loaded"),
+                    Placement::Inside,
+                    now,
+                );
                 return KEEP_ALIVE;
             };
             playback.advance(delta);
@@ -357,7 +401,7 @@ impl Engine {
                 return self.frame_interval - since;
             }
             let frame = clip.frame(position.0).clone();
-            self.present(frame, now);
+            self.present(frame, Placement::Overscan, now);
             if self.last_position != Some(position) {
                 self.last_position = Some(position);
                 self.emit(OledEvent::Position {
@@ -379,12 +423,17 @@ impl Engine {
             let frame = match self.source {
                 OledSource::System => {
                     self.stats = self.sampler.sample();
-                    widgets::render_system(&clock, self.clock_seconds, &self.stats)
+                    widgets::render_system(
+                        &clock,
+                        self.clock_seconds,
+                        &self.stats,
+                        self.protection.is_enabled(),
+                    )
                 }
                 OledSource::Clock => widgets::render_clock(&clock, self.clock_seconds),
                 OledSource::Text | OledSource::Gif => widgets::render_text(&self.text),
             };
-            self.present(frame, now);
+            self.present(frame, Placement::Inside, now);
             // Wake up right after the next full second so that the clock ticks evenly.
             let into_second = Duration::from_millis(u64::from(clock.timestamp_subsec_millis()));
             self.last_widget = Some(now.checked_sub(into_second).unwrap_or(now));
@@ -398,7 +447,8 @@ impl Engine {
     }
 
     /// Publishes a frame if it changed or the keep-alive is due.
-    fn present(&mut self, frame: FrameBuffer, now: Instant) {
+    fn present(&mut self, source: FrameBuffer, placement: Placement, now: Instant) {
+        let frame = self.protection.place(&source, placement);
         let changed = self.shown.as_ref() != Some(&frame);
         let stale = self
             .last_sent
@@ -408,6 +458,8 @@ impl Engine {
         }
         self.last_sent = Some(now);
         if self.streaming {
+            let content = (placement != Placement::Fixed).then_some(&source);
+            self.protection.show(&frame, content);
             let _ = self
                 .hid
                 .send(HidCommand::ShowFrame(Box::new(frame.clone())));
@@ -487,6 +539,54 @@ mod tests {
         engine.handle(OledCommand::SetPlaying(false));
         let sent = simulate(&mut engine, &hid, Duration::from_secs(5));
         assert!((4..=6).contains(&sent), "{sent}");
+    }
+
+    /// Shows the clock for three hours and returns the total time and that of the most used pixel.
+    fn clock_wear(protection: bool) -> (Duration, Duration) {
+        let (mut engine, _hid, events) = engine();
+        engine.handle(OledCommand::SetPanel(Some(Panel { storage: None })));
+        engine.handle(OledCommand::SetProtection(protection));
+        engine.handle(OledCommand::SetSource(OledSource::Clock));
+        let mut now = Instant::now();
+        for _ in 0..3 * 3600 {
+            engine.last_widget = None;
+            engine.tick(now, Duration::from_secs(1));
+            now += Duration::from_secs(1);
+        }
+        let summaries = events.try_iter().filter_map(|event| match event {
+            OledEvent::Wear(summary) => Some(summary),
+            _ => None,
+        });
+        let last = summaries.last().unwrap();
+        (last.total, last.max)
+    }
+
+    #[test]
+    fn moving_the_clock_reduces_the_wear() {
+        let (total, fixed) = clock_wear(false);
+        assert!(fixed > total * 9 / 10, "{fixed:?} of {total:?}");
+        let (total, moving) = clock_wear(true);
+        assert!(moving < total * 4 / 10, "{moving:?} of {total:?}");
+    }
+
+    #[test]
+    fn display_wears_only_while_frames_are_sent() {
+        let (mut engine, hid, _events) = engine();
+        engine.handle(OledCommand::SetPanel(Some(Panel { storage: None })));
+        engine.handle(OledCommand::SetSource(OledSource::Text));
+        let mut total = |command| {
+            engine.handle(command);
+            // The virtual clock starts again.
+            engine.last_sent = None;
+            simulate(&mut engine, &hid, Duration::from_secs(10));
+            engine.protection.save();
+            engine.protection.summary().total.as_secs_f32().round()
+        };
+        assert_eq!(total(OledCommand::SetStreaming(false)), 0.0);
+        let on = total(OledCommand::SetStreaming(true));
+        assert!((8.0..=10.0).contains(&on), "{on}");
+        assert_eq!(total(OledCommand::SetDark(true)), on);
+        assert!(total(OledCommand::SetDark(false)) > on);
     }
 
     #[test]

@@ -14,7 +14,7 @@ Only the optional virtual controller needs a driver.
 - **Controller:** analog keys drive the sticks, triggers and buttons of a virtual Xbox 360 controller.
   A key can do something extra when it is pressed all the way.
 - **OLED:** clock, CPU/RAM, text and GIFs on the 128x40 display, with a live preview. Keeps running in
-  the tray after the window is closed.
+  the tray after the window is closed. Moves the picture against burn-in.
 - **Analog Monitor:** live travel of every analog key in % and mm, with guided calibration.
 - **Actuation:** 0.1–4.0 mm globally or per key, and Rapid Trigger where the command is known. Can measure
   how deep you press the keys and suggest a matching depth for typing or gaming.
@@ -111,6 +111,17 @@ Sensors differ from key to key, and many never reach the range OpenApex assumes 
 Calibrate keys* measures each key: press every key firmly once, then finish. Full travel is reached
 slightly before the measured end, so that 100 % is always possible. The result is stored on the computer
 per keyboard model, not on the keyboard, and also applies to the virtual controller.
+
+## Burn-in protection
+
+Pixels of an OLED get darker the longer they are lit. OpenApex records how long each pixel of the
+display was on, and once a minute moves the picture to where it adds the least to worn pixels. Clock,
+text and pictures of other programs are never cut off; of a GIF, up to two pixels may leave the display
+on each side. *Display > Burn-in protection* shows the record and turns the movement off.
+
+The record is stored per keyboard model in `oled-wear-<PID>.json` in the settings folder. Quit OpenApex and
+delete the file to start over, for example with a new keyboard. Time in which the keyboard shows its own
+picture is not known and therefore not counted. *Settings > When idle* protects the display even better.
 
 ## Broken LEDs
 
@@ -228,7 +239,7 @@ A file in `%APPDATA%\OpenApex` that cannot be read is renamed to `*.invalid` ins
 | `src/hid/` | Device scan, transports (real, simulated), worker thread |
 | `src/protocol/` | Pure encoders and decoders per firmware family, no I/O |
 | `src/analog/` | Calibration to 0.0–1.0, distribution to sinks, actuation suggestions |
-| `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets |
+| `src/oled/` | Framebuffer, GIF decoding, 1-bit conversion, playback, widgets, burn-in protection |
 | `src/effects.rs` | Lighting effects, shared by the keyboard and the preview |
 | `src/key_events.rs` | Key presses from Windows for the press effects |
 | `src/gamepad.rs` | Mapping of keys to the virtual controller |

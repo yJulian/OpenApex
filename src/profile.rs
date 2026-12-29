@@ -16,6 +16,7 @@ use crate::gamepad::ControllerConfig;
 use crate::oled::convert::ConvertOptions;
 use crate::oled::engine::OledSource;
 use crate::oled::playback::SPEED_RANGE;
+use crate::oled::wear::WearMap;
 use crate::protocol::actuation::{ActuationConfig, KeyActuation, MAX_MM, MIN_MM};
 use crate::protocol::keys::{Layout, actuation_keys};
 
@@ -236,6 +237,8 @@ pub struct AppSettings {
     pub labels: Option<u32>,
     /// Turn lighting and display dark after this many minutes without input.
     pub idle_minutes: Option<u32>,
+    /// Moves the picture on the display against burn-in.
+    pub oled_protection: bool,
     pub keyboards: BTreeMap<u16, KeyboardSettings>,
     pub app_rules: Vec<AppRule>,
     /// Profiles in the tray menu and for the key combinations.
@@ -264,6 +267,7 @@ impl Default for AppSettings {
             layout: None,
             labels: None,
             idle_minutes: None,
+            oled_protection: true,
             keyboards: BTreeMap::new(),
             app_rules: Vec::new(),
             quick_profiles: Vec::new(),
@@ -331,6 +335,20 @@ impl Store {
             .with_context(|| format!("Cannot save {}", path.display()))
     }
 
+    /// How long each pixel of a keyboard's display was lit, or `None` if it was never recorded.
+    pub fn load_wear(&self, pid: u16) -> Result<Option<WearMap>> {
+        self.load(&wear_file(pid), parse)
+    }
+
+    pub fn save_wear(&self, pid: u16, wear: &WearMap) -> Result<()> {
+        let path = self.dir.join(wear_file(pid));
+        std::fs::create_dir_all(&self.dir)
+            .map_err(Into::into)
+            .and_then(|()| Ok(serde_json::to_string(wear)?))
+            .and_then(|json| write(&path, &json))
+            .with_context(|| format!("Cannot save {}", path.display()))
+    }
+
     /// Reads a file. One that cannot be used is renamed, so that saving does not destroy it.
     fn load<T>(&self, name: &str, parse: impl Fn(&str) -> Result<T>) -> Result<Option<T>> {
         let path = self.dir.join(name);
@@ -348,6 +366,10 @@ impl Store {
             })
             .with_context(|| format!("Cannot load {}", path.display()))
     }
+}
+
+fn wear_file(pid: u16) -> String {
+    format!("oled-wear-{pid:04X}.json")
 }
 
 fn parse<T: DeserializeOwned>(json: &str) -> Result<T> {

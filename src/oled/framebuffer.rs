@@ -74,6 +74,74 @@ impl FrameBuffer {
         self.data.iter().map(|byte| byte.count_ones()).sum()
     }
 
+    /// Calls `f` with the index of every lit pixel, counted row by row.
+    pub fn for_each_lit(&self, mut f: impl FnMut(usize)) {
+        for (i, &byte) in self.data.iter().enumerate() {
+            let mut rest = byte;
+            while rest != 0 {
+                let bit = rest.leading_zeros() as usize;
+                f(i * 8 + bit);
+                rest &= !(0x80 >> bit);
+            }
+        }
+    }
+
+    /// One integer per row, the leftmost pixel in the most significant bit.
+    fn rows(&self) -> [u128; HEIGHT] {
+        let (rows, _) = self.data.as_chunks::<STRIDE>();
+        std::array::from_fn(|y| u128::from_be_bytes(rows[y]))
+    }
+
+    /// The picture moved to the right and down. What leaves the display is lost.
+    pub fn shifted(&self, dx: i32, dy: i32) -> Self {
+        let rows = self.rows();
+        let mut moved = Self::new();
+        for (y, target) in moved
+            .data
+            .as_chunks_mut::<STRIDE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let row = usize::try_from(y as i32 - dy)
+                .ok()
+                .and_then(|y| rows.get(y))
+                .copied()
+                .unwrap_or(0);
+            let row = if dx < 0 {
+                row.checked_shl(dx.unsigned_abs())
+            } else {
+                row.checked_shr(dx.unsigned_abs())
+            };
+            target.copy_from_slice(&row.unwrap_or(0).to_be_bytes());
+        }
+        moved
+    }
+
+    /// Adds the lit pixels of `other`. Returns whether any of them was new.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (byte, other) in self.data.iter_mut().zip(other.data) {
+            changed |= other & !*byte != 0;
+            *byte |= other;
+        }
+        changed
+    }
+
+    /// First column, first row, last column and last row with a lit pixel.
+    pub fn bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        let rows = self.rows();
+        let top = rows.iter().position(|&row| row != 0)?;
+        let bottom = rows.iter().rposition(|&row| row != 0)?;
+        let columns = rows.iter().fold(0, |all, row| all | row);
+        Some((
+            columns.leading_zeros() as usize,
+            top,
+            WIDTH - 1 - columns.trailing_zeros() as usize,
+            bottom,
+        ))
+    }
+
     /// Horizontal runs of lit pixels as `(x, y, length)`. Lets a renderer draw far fewer quads
     /// than one per pixel.
     pub fn runs(&self) -> Vec<(usize, usize, usize)> {
@@ -133,6 +201,27 @@ mod tests {
         assert_eq!(frame.lit_pixels(), 2);
         frame.set(0, 0, false);
         assert!(!frame.get(0, 0));
+    }
+
+    #[test]
+    fn shifting_and_bounds() {
+        let mut frame = FrameBuffer::new();
+        assert_eq!(frame.bounds(), None);
+        frame.set(7, 3, true);
+        frame.set(100, 20, true);
+        assert_eq!(frame.bounds(), Some((7, 3, 100, 20)));
+        assert_eq!(frame.shifted(27, 19).bounds(), Some((34, 22, 127, 39)));
+        assert_eq!(frame.shifted(-7, -3).bounds(), Some((0, 0, 93, 17)));
+        assert_eq!(frame.shifted(-8, 0).bounds(), Some((92, 20, 92, 20)));
+        assert_eq!(frame.shifted(0, 20).bounds(), Some((7, 23, 7, 23)));
+        assert_eq!(frame.shifted(128, 0).lit_pixels(), 0);
+        let mut lit = Vec::new();
+        frame.for_each_lit(|i| lit.push(i));
+        assert_eq!(lit, [3 * WIDTH + 7, 20 * WIDTH + 100]);
+        let mut all = frame.shifted(1, 0);
+        assert!(all.merge(&frame));
+        assert!(!all.merge(&frame));
+        assert_eq!(all.lit_pixels(), 4);
     }
 
     #[test]

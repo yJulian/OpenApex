@@ -1,17 +1,24 @@
-//! OLED content, GIF player and preview.
+//! OLED content, GIF player, preview and burn-in protection.
+
+use std::time::Duration;
 
 use gpui::{Context, div, prelude::*, px};
 
 use super::components::{
     ButtonStyle, button, field, hint, labelled_slider, panel, segmented, slider, toggle,
 };
-use super::preview::oled_preview;
+use super::preview::{oled_preview, wear_preview};
 use super::root::RootView;
 use super::theme;
 use crate::hid::HidCommand;
 use crate::oled::convert::{ConvertOptions, MonoMode, ScaleMode};
 use crate::oled::engine::{OledCommand, OledSource};
 use crate::oled::playback::SPEED_RANGE;
+
+fn format_hours(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    format!("{} h {:02} min", minutes / 60, minutes % 60)
+}
 
 impl RootView {
     pub(super) fn render_oled(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -36,6 +43,43 @@ impl RootView {
                         .child(self.render_conversion(cx).flex_1()),
                 )
             })
+            .child(self.render_protection(cx))
+    }
+
+    fn render_protection(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wear = &self.oled.wear;
+        let value = |label, time| field(label, format_hours(time));
+        panel("Burn-in protection").child(
+            div()
+                .flex()
+                .gap_4()
+                .child(wear_preview(wear, 3.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(toggle(
+                            "protection",
+                            "Move the picture to less used pixels",
+                            self.profiles.settings.oled_protection,
+                            true,
+                            cx.listener(|this, on: &bool, _, cx| {
+                                let on = *on;
+                                this.change_settings(|settings| settings.oled_protection = on, cx);
+                                this.send_oled(OledCommand::SetProtection(on));
+                            }),
+                        ))
+                        .child(value("Display on", wear.total))
+                        .child(value("Most used pixel", wear.max))
+                        .child(value("Average pixel", wear.average))
+                        .child(hint(
+                            "The brighter a pixel in the picture, the longer it was lit compared to the others. Updated once a minute, counted only while OpenApex uses the display.",
+                        )),
+                ),
+        )
     }
 
     fn render_source(&self, cx: &mut Context<Self>) -> impl IntoElement {

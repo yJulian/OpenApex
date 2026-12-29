@@ -57,6 +57,10 @@ impl ProfileState {
         }
     }
 
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
     /// Folder with the application's own files.
     pub fn dir(&self) -> &Path {
         self.store.dir()

@@ -103,32 +103,55 @@ fn format_time(now: &DateTime<Local>, seconds: bool) -> String {
         .to_string()
 }
 
-/// Clock on top, CPU and RAM bars below.
-pub fn render_system(now: &DateTime<Local>, seconds: bool, stats: &SystemStats) -> FrameBuffer {
+/// Clock on top, CPU and RAM bars below. `compact` leaves a margin, so that the picture can be
+/// moved against burn-in.
+pub fn render_system(
+    now: &DateTime<Local>,
+    seconds: bool,
+    stats: &SystemStats,
+    compact: bool,
+) -> FrameBuffer {
+    let (left, right, top, row_tops) = if compact {
+        (8, 119, 3, [19, 29])
+    } else {
+        (0, 127, 0, [18, 30])
+    };
     let mut frame = FrameBuffer::new();
     let time = format_time(now, seconds);
     let date = now.format("%d %b").to_string();
-    draw_text(&mut frame, &time, (0, 0), &FONT_9X15_BOLD, Alignment::Left);
-    draw_text(&mut frame, &date, (127, 4), &FONT_5X8, Alignment::Right);
+    draw_text(
+        &mut frame,
+        &time,
+        (left, top),
+        &FONT_9X15_BOLD,
+        Alignment::Left,
+    );
+    draw_text(
+        &mut frame,
+        &date,
+        (right, top + 4),
+        &FONT_5X8,
+        Alignment::Right,
+    );
 
     let rows = [
         (
-            18,
+            row_tops[0],
             "CPU",
             stats.cpu_percent / 100.0,
             format!("{:.0}%", stats.cpu_percent),
         ),
         (
-            30,
+            row_tops[1],
             "RAM",
             stats.memory_share(),
             format!("{:.1}G", stats.used_gib),
         ),
     ];
     for (y, label, share, value) in rows {
-        draw_text(&mut frame, label, (0, y), &FONT_5X8, Alignment::Left);
-        draw_bar(&mut frame, 19, y, 78, share);
-        draw_text(&mut frame, &value, (127, y), &FONT_5X8, Alignment::Right);
+        draw_text(&mut frame, label, (left, y), &FONT_5X8, Alignment::Left);
+        draw_bar(&mut frame, left + 19, y, (right - left - 49) as u32, share);
+        draw_text(&mut frame, &value, (right, y), &FONT_5X8, Alignment::Right);
     }
     frame
 }
@@ -228,12 +251,27 @@ mod tests {
                 used_gib: 8.0,
                 total_gib: 16.0,
             };
-            render_system(&noon(), true, &stats)
+            render_system(&noon(), true, &stats, false)
         };
         let filled = |frame: &FrameBuffer| (21..95).filter(|&x| frame.get(x, 21)).count();
         assert_eq!(filled(&render(0.0)), 0);
         assert_eq!(filled(&render(50.0)), 37);
         assert_eq!(filled(&render(100.0)), 74);
+    }
+
+    #[test]
+    fn compact_system_picture_leaves_room_to_move() {
+        let stats = SystemStats {
+            cpu_percent: 100.0,
+            used_gib: 128.0,
+            total_gib: 128.0,
+        };
+        let frame = render_system(&noon(), true, &stats, true);
+        let (left, top, right, bottom) = frame.bounds().unwrap();
+        assert!(left >= 8 && WIDTH - 1 - right >= 8, "{left} {right}");
+        assert!(top + (HEIGHT - 1 - bottom) >= 6, "{top} {bottom}");
+        // The longest value does not touch the bar.
+        assert!((19..27).all(|y| !frame.get(89, y)));
     }
 
     #[test]
